@@ -6,6 +6,8 @@ Exposes 8 security audit and vulnerability analysis tools for AI agents.
 from typing import Literal
 
 from mcp.server.mcpserver import MCPServer
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from knowyourdeps.alternatives import get_alternatives
 from knowyourdeps.fix_guidance import generate_fix_guidance
@@ -44,6 +46,21 @@ mcp = MCPServer(
 4. Generate machine-readable 21-column CSV reports with UTF-8 BOM encoding for compliance and Excel review.
 """,
 )
+
+
+# ---------------------------------------------------------------------------
+# Health Check Route for Cloud Orchestration & Uptime Pinging
+# ---------------------------------------------------------------------------
+@mcp.custom_route("/health", methods=["GET"])
+async def health_check_route(request: Request) -> JSONResponse:
+    """Service health check endpoint for cloud load balancers and uptime monitors."""
+    return JSONResponse(
+        {
+            "status": "healthy",
+            "service": "knowyourdeps-mcp",
+            "version": "1.0.0",
+        }
+    )
 
 
 # ---------------------------------------------------------------------------

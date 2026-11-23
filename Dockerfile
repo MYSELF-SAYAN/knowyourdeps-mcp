@@ -11,10 +11,11 @@ RUN groupadd -g 10001 appgroup && \
 
 WORKDIR /app
 
-# Set environment defaults
+# Set environment defaults and ensure uv virtualenv binaries are on PATH
 ENV PYTHONUNBUFFERED=1 \
     UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
+    PATH="/app/.venv/bin:$PATH" \
     PORT=8000 \
     HOST=0.0.0.0
 
@@ -43,4 +44,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD curl -f http://localhost:${PORT:-8000}/health || exit 1
 
 # Launch MCP Server with dynamic PORT binding for Cloud Run / Render / Railway
-CMD ["sh", "-c", "knowyourdeps-mcp --transport sse --host 0.0.0.0 --port ${PORT:-8000}"]
+CMD ["sh", "-c", "exec /app/.venv/bin/knowyourdeps-mcp --transport sse --host 0.0.0.0 --port ${PORT:-8000}"]
