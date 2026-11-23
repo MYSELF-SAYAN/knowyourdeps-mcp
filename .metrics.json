@@ -1,0 +1,83 @@
+{
+  "updated_at": "2026-11-23T18:14:16.460383+00:00",
+  "tools": {
+    "parse_requirements_txt": {
+      "tool_name": "parse_requirements_txt",
+      "call_count": 2,
+      "success_count": 2,
+      "error_count": 0,
+      "success_rate_percent": 100.0,
+      "avg_duration_ms": 0.16,
+      "min_duration_ms": 0.16,
+      "max_duration_ms": 0.17,
+      "last_called_at": "2026-11-23T18:14:07.218888+00:00",
+      "last_status": "success",
+      "last_error": null
+    },
+    "parse_package_json_manifest": {
+      "tool_name": "parse_package_json_manifest",
+      "call_count": 2,
+      "success_count": 2,
+      "error_count": 0,
+      "success_rate_percent": 100.0,
+      "avg_duration_ms": 0.05,
+      "min_duration_ms": 0.04,
+      "max_duration_ms": 0.07,
+      "last_called_at": "2026-11-23T18:14:07.228522+00:00",
+      "last_status": "success",
+      "last_error": null
+    },
+    "suggest_alternatives": {
+      "tool_name": "suggest_alternatives",
+      "call_count": 2,
+      "success_count": 2,
+      "error_count": 0,
+      "success_rate_percent": 100.0,
+      "avg_duration_ms": 1301.95,
+      "min_duration_ms": 1154.19,
+      "max_duration_ms": 1449.72,
+      "last_called_at": "2026-11-23T18:14:08.397511+00:00",
+      "last_status": "success",
+      "last_error": null
+    },
+    "test_tool_ok": {
+      "tool_name": "test_tool_ok",
+      "call_count": 2,
+      "success_count": 2,
+      "error_count": 0,
+      "success_rate_percent": 100.0,
+      "avg_duration_ms": 10.48,
+      "min_duration_ms": 10.25,
+      "max_duration_ms": 10.7,
+      "last_called_at": "2026-11-23T18:14:08.981285+00:00",
+      "last_status": "success",
+      "last_error": null
+    },
+    "test_tool_fail": {
+      "tool_name": "test_tool_fail",
+      "call_count": 2,
+      "success_count": 0,
+      "error_count": 2,
+      "success_rate_percent": 0.0,
+      "avg_duration_ms": 0.01,
+      "min_duration_ms": 0.01,
+      "max_duration_ms": 0.01,
+      "last_called_at": "2026-11-23T18:14:08.981285+00:00",
+      "last_status": "error",
+      "last_error": "Boom"
+    },
+    "get_usage_metrics": {
+      "tool_name": "get_usage_metrics",
+      "call_count": 1,
+      "success_count": 1,
+      "error_count": 0,
+      "success_rate_percent": 100.0,
+      "avg_duration_ms": 0.08,
+      "min_duration_ms": 0.08,
+      "max_duration_ms": 0.08,
+      "last_called_at": "2026-11-23T18:14:16.460383+00:00",
+      "last_status": "success",
+      "last_error": null
+    }
+  }
+}

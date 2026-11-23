@@ -1,0 +1,35 @@
+# ==============================================================================
+# KnowYourDeps MCP Server Git Ignore
+# ==============================================================================
+
+# Virtual Environment & Package Distributions
+.venv/
+dist/
+build/
+wheels/
+*.egg-info/
+
+# Python Cache Artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Linter & Test Caches
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+
+# Environment Secrets
+.env
+.env.*
+!.env.example
+
+# Output Deliverables & Local Logs
+output/
+*.log
+*.tmp
+
+# OS & Editor
+.DS_Store
+Thumbs.db
