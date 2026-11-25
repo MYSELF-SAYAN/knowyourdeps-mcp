@@ -48,8 +48,10 @@ def generate_csv_report(report_input: ReportCsvInput) -> ReportOutput:
     writer.writerow(CSV_HEADERS)
 
     for pkg in scan.packages:
-        # If package is clean (0 CVEs), write 1 verification row with status=CLEAN
+        # If package is clean (0 CVEs), write 1 verification row with status=CLEAN (if requested)
         if not pkg.vulnerabilities:
+            if not report_input.include_clean_packages:
+                continue
             writer.writerow(
                 [
                     pkg.name,

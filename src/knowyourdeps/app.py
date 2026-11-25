@@ -15,6 +15,7 @@ from knowyourdeps.models import (
     FixGuidance,
     FixGuidanceInput,
     ParseLockFileInput,
+    ParseManifestInput,
     ParsePackageJsonInput,
     ParseRequirementsInput,
     ParseResult,
@@ -26,6 +27,7 @@ from knowyourdeps.models import (
     SuggestAlternativesInput,
 )
 from knowyourdeps.parsers import (
+    parse_manifest,
     parse_package_json,
     parse_package_lock,
     parse_requirements,
@@ -107,6 +109,15 @@ async def api_parse_lock_file(
 ):
     """Parse npm package-lock.json resolved dependency tree."""
     return parse_package_lock(payload)
+
+
+@app.post("/api/parse/manifest", response_model=ParseResult, tags=["Parsers"])
+async def api_parse_manifest(
+    payload: ParseManifestInput,
+    _auth: Annotated[str | None, Depends(verify_api_key)] = None,
+):
+    """Auto-detect and parse any Python or npm manifest/lockfile."""
+    return parse_manifest(payload)
 
 
 @app.post("/api/scan", response_model=ScanResult, tags=["Scanner"])

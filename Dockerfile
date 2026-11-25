@@ -43,5 +43,5 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD curl -f http://localhost:${PORT:-8000}/health || exit 1
 
-# Launch MCP Server with dynamic PORT binding for Cloud Run / Render / Railway
-CMD ["sh", "-c", "exec /app/.venv/bin/knowyourdeps-mcp --transport sse --host 0.0.0.0 --port ${PORT:-8000}"]
+# Launch MCP Server serving both Streamable HTTP (/mcp) and legacy SSE (/sse) with dynamic PORT binding
+CMD ["sh", "-c", "exec /app/.venv/bin/knowyourdeps-mcp --transport dual --host 0.0.0.0 --port ${PORT:-8000}"]

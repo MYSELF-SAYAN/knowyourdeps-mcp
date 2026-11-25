@@ -109,3 +109,33 @@ def test_csv_report_generation(tmp_path):
     # Row 2: flask clean verification
     assert "flask" in lines[2]
     assert "CLEAN" in lines[2]
+
+
+def test_reporters_exclude_clean_packages(tmp_path):
+    scan = create_sample_scan_result()
+
+    # Markdown without clean packages
+    out_md = tmp_path / "test_report_cve_only.md"
+    rep_md = generate_markdown_report(
+        ReportMdInput(
+            scan_result=scan,
+            output_path=str(out_md),
+            include_clean_packages=False,
+        )
+    )
+    assert "lodash@4.17.15" in rep_md.content
+    assert "omitted from detailed listing" in rep_md.content
+
+    # CSV without clean packages
+    out_csv = tmp_path / "test_report_cve_only.csv"
+    rep_csv = generate_csv_report(
+        ReportCsvInput(
+            scan_result=scan,
+            output_path=str(out_csv),
+            include_clean_packages=False,
+        )
+    )
+    lines = rep_csv.content.strip().splitlines()
+    assert len(lines) == 2  # Header + 1 vulnerable row only (flask omitted)
+    assert "lodash" in lines[1]
+    assert "flask" not in rep_csv.content

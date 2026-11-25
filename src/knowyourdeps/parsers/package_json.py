@@ -1,29 +1,13 @@
 """Parser for npm package.json manifest files."""
 
-import json
-from pathlib import Path
+from typing import Any
 
 from knowyourdeps.models import ParsedDependency, ParsePackageJsonInput, ParseResult
+from knowyourdeps.parsers.common import normalize_npm_spec, resolve_json_object
 
 
-def parse_package_json(input_data: ParsePackageJsonInput) -> ParseResult:
-    """Parse package.json content or file path into typed dependencies."""
-    raw_content = input_data.content
-
-    if input_data.file_path:
-        p = Path(input_data.file_path)
-        if not p.exists():
-            raise FileNotFoundError(f"File not found: {input_data.file_path}")
-        raw_content = p.read_text(encoding="utf-8")
-
-    if not raw_content:
-        return ParseResult(dependencies=[], total_count=0, warnings=["Empty package.json provided"])
-
-    try:
-        data = json.loads(raw_content)
-    except json.JSONDecodeError as err:
-        raise ValueError(f"Invalid package.json syntax: {err}")
-
+def parse_package_json_dict(data: dict[str, Any], *, include_dev: bool = True) -> ParseResult:
+    """Extract normalized dependencies from a parsed package.json mapping."""
     project_name = data.get("name")
     project_version = data.get("version")
     dependencies: list[ParsedDependency] = []
@@ -35,7 +19,7 @@ def parse_package_json(input_data: ParsePackageJsonInput) -> ParseResult:
         ("peerDependencies", False),
         ("optionalDependencies", False),
     ]
-    if input_data.include_dev:
+    if include_dev:
         target_groups.append(("devDependencies", True))
 
     for group_name, is_dev in target_groups:
@@ -48,21 +32,14 @@ def parse_package_json(input_data: ParsePackageJsonInput) -> ParseResult:
             if not isinstance(spec, str):
                 continue
 
-            # Strip protocol prefixes if any (e.g. npm:, workspace:, file:)
-            clean_spec = spec
-            if clean_spec.startswith(("workspace:", "file:", "link:")):
+            resolved_name, clean_spec, pinned, warning = normalize_npm_spec(name, spec)
+            if warning:
                 warnings.append(f"Skipped local package reference in {group_name}: {name}@{spec}")
                 continue
 
-            # Detect exact pinned version (no ^, ~, >, <, *)
-            pinned: str | None = None
-            clean_version = clean_spec.lstrip("v").strip()
-            if not any(c in clean_spec for c in ("^", "~", ">", "<", "*", "x", "|", " ")):
-                pinned = clean_version
-
             dependencies.append(
                 ParsedDependency(
-                    name=name,
+                    name=resolved_name,
                     constraint=clean_spec,
                     pinned_version=pinned,
                     ecosystem="npm",
@@ -82,3 +59,11 @@ def parse_package_json(input_data: ParsePackageJsonInput) -> ParseResult:
         project_version=project_version,
         groups=groups,
     )
+
+
+def parse_package_json(input_data: ParsePackageJsonInput) -> ParseResult:
+    """Parse package.json content, JSON object, or file path into typed dependencies."""
+    data = resolve_json_object(input_data.content, input_data.file_path, "package.json")
+    if data is None:
+        return ParseResult(dependencies=[], total_count=0, warnings=["Empty package.json provided"])
+    return parse_package_json_dict(data, include_dev=input_data.include_dev)

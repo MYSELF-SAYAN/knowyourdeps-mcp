@@ -1,12 +1,14 @@
 """Pydantic schemas and typed definitions for the KnowYourDeps MCP server."""
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
 Ecosystem = Literal["npm", "pypi"]
 SeverityLevel = Literal["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"]
 PackageStatus = Literal["safe", "vulnerable", "unavailable"]
+JsonContent = str | dict[str, Any]
+RequirementsContent = str | list[str]
 
 
 # ---------------------------------------------------------------------------
@@ -26,39 +28,57 @@ class ParsedDependency(BaseModel):
     is_dev: bool = Field(False, description="Whether this is a development-only dependency")
 
 
-class ParseRequirementsInput(BaseModel):
-    content: str | None = Field(None, description="Raw text content of requirements.txt")
-    file_path: str | None = Field(None, description="Absolute file path to requirements.txt")
+class _BaseManifestInput(BaseModel):
+    """Shared validation for manifest parsing inputs supporting inline content or local paths."""
+
+    file_path: str | None = Field(
+        None,
+        description="Local file path (works for local stdio servers; pass 'content' when calling remote MCP servers)",
+    )
 
     @model_validator(mode="after")
-    def require_at_least_one(self) -> "ParseRequirementsInput":
-        if not self.content and not self.file_path:
+    def require_at_least_one(self) -> "_BaseManifestInput":
+        content = getattr(self, "content", None)
+        if content is None and not self.file_path:
             raise ValueError("Either 'content' or 'file_path' must be provided.")
         return self
 
 
-class ParsePackageJsonInput(BaseModel):
-    content: str | None = Field(None, description="Raw JSON content of package.json")
-    file_path: str | None = Field(None, description="Absolute file path to package.json")
+class ParseRequirementsInput(_BaseManifestInput):
+    content: RequirementsContent | None = Field(
+        None,
+        description="Raw text content (or line list) of requirements.txt",
+    )
+
+
+class ParsePackageJsonInput(_BaseManifestInput):
+    content: JsonContent | None = Field(
+        None,
+        description="Raw JSON string or parsed JSON object of package.json",
+    )
     include_dev: bool = Field(True, description="Whether to include devDependencies")
 
-    @model_validator(mode="after")
-    def require_at_least_one(self) -> "ParsePackageJsonInput":
-        if not self.content and not self.file_path:
-            raise ValueError("Either 'content' or 'file_path' must be provided.")
-        return self
 
-
-class ParseLockFileInput(BaseModel):
-    content: str | None = Field(None, description="Raw JSON content of package-lock.json")
-    file_path: str | None = Field(None, description="Absolute file path to package-lock.json")
+class ParseLockFileInput(_BaseManifestInput):
+    content: JsonContent | None = Field(
+        None,
+        description="Raw JSON string or parsed JSON object of package-lock.json",
+    )
     max_depth: int = Field(-1, description="Maximum dependency depth to traverse (-1 for unlimited)")
 
-    @model_validator(mode="after")
-    def require_at_least_one(self) -> "ParseLockFileInput":
-        if not self.content and not self.file_path:
-            raise ValueError("Either 'content' or 'file_path' must be provided.")
-        return self
+
+class ParseManifestInput(_BaseManifestInput):
+    content: JsonContent | list[str] | None = Field(
+        None,
+        description="Raw manifest text, line list, or parsed JSON object",
+    )
+    filename: str | None = Field(
+        None,
+        description="Optional filename hint (e.g. 'requirements.txt', 'pyproject.toml', 'package.json', 'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'uv.lock', 'poetry.lock')",
+    )
+    ecosystem: Ecosystem | None = Field(None, description="Optional ecosystem hint ('npm' or 'pypi')")
+    include_dev: bool = Field(True, description="Whether to include development dependencies")
+    max_depth: int = Field(-1, description="Maximum dependency depth to traverse (-1 for unlimited)")
 
 
 class ParseResult(BaseModel):
@@ -188,11 +208,17 @@ class ReportMdInput(BaseModel):
     output_path: str | None = Field(None, description="Optional path to write the markdown report")
     project_name: str = Field("Project", description="Project title for header")
     include_alternatives: bool = Field(True, description="Whether to fetch and attach alternative suggestions")
+    include_clean_packages: bool = Field(
+        True, description="Whether to include clean packages (0 CVEs) in the detailed report"
+    )
 
 
 class ReportCsvInput(BaseModel):
     scan_result: ScanResult
     output_path: str | None = Field(None, description="Optional path to write the CSV report")
+    include_clean_packages: bool = Field(
+        True, description="Whether to include clean packages (0 CVEs) in the CSV dataset"
+    )
 
 
 class ReportOutput(BaseModel):

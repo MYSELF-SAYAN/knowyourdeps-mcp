@@ -137,7 +137,11 @@ def generate_markdown_report(report_input: ReportMdInput) -> ReportOutput:
     # Clean Packages Section
     clean_results = [p for p in scan.packages if p.status == "safe"]
     md.append(f"## 3. ✅ Clean Packages ({len(clean_results)})\n")
-    if clean_results:
+    if not report_input.include_clean_packages:
+        md.append(
+            f"ℹ️ *{len(clean_results)} clean package(s) verified with 0 known CVEs (omitted from detailed listing per user preference).*  \n"
+        )
+    elif clean_results:
         md.append("| # | Package | Version | Ecosystem | Group | Status |")
         md.append("|---|---|---|---|---|---|")
         for i, cp in enumerate(clean_results, start=1):

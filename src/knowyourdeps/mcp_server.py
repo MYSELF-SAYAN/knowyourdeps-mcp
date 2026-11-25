@@ -1,11 +1,15 @@
 """KnowYourDeps Model Context Protocol (MCP) Server.
 
-Exposes 8 security audit and vulnerability analysis tools for AI agents.
+Exposes dependency manifest parsers, vulnerability scanning, and reporting tools for AI agents.
 """
 
-from typing import Literal
+from collections.abc import Callable
+from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import ValidationError
+from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -14,10 +18,12 @@ from knowyourdeps.fix_guidance import generate_fix_guidance
 from knowyourdeps.http_client import get_http_client
 from knowyourdeps.models import (
     AlternativePackage,
+    Ecosystem,
     FixGuidance,
     FixGuidanceInput,
     PackageTarget,
     ParseLockFileInput,
+    ParseManifestInput,
     ParsePackageJsonInput,
     ParseRequirementsInput,
     ParseResult,
@@ -27,6 +33,9 @@ from knowyourdeps.models import (
     ScanInput,
     ScanResult,
     SuggestAlternativesInput,
+)
+from knowyourdeps.parsers import (
+    parse_manifest as run_parse_manifest,
 )
 from knowyourdeps.parsers import (
     parse_package_json,
@@ -40,12 +49,23 @@ mcp = MCPServer(
     name="knowyourdeps",
     description="Dependency security intelligence, multi-engine CVE scanner, and compliance reporting engine.",
     instructions="""Use this server to perform comprehensive dependency security audits:
-1. Parse Python requirements.txt or npm package.json/package-lock.json.
+1. Parse dependency manifests and lockfiles (requirements.txt, pyproject.toml, uv.lock, poetry.lock, package.json, package-lock.json, yarn.lock, pnpm-lock.yaml).
+   NOTE: When connected to a remote cloud MCP endpoint, read files locally and pass text or JSON via 'content' (the remote server cannot read local disk 'file_path' values).
 2. Scan packages and exact versions against OSV.dev, deps.dev, NVD, and GitHub Advisories.
 3. Generate detailed human-readable Markdown reports (with clean packages, affected CVEs, fix guidance, and alternatives).
 4. Generate machine-readable 21-column CSV reports with UTF-8 BOM encoding for compliance and Excel review.
 """,
 )
+
+
+def _run_tool_sync[T](fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+    """Execute a synchronous tool handler and convert user-facing errors into explicit ToolErrors."""
+    try:
+        return fn(*args, **kwargs)
+    except ToolError:
+        raise
+    except (FileNotFoundError, IsADirectoryError, ValueError, TypeError, ValidationError) as exc:
+        raise ToolError(str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -68,37 +88,37 @@ async def health_check_route(request: Request) -> JSONResponse:
 # ---------------------------------------------------------------------------
 @mcp.tool()
 def parse_requirements_txt(
-    content: str | None = None,
+    content: str | list[str] | None = None,
     file_path: str | None = None,
 ) -> ParseResult:
-    """Parse a Python requirements.txt file and extract package names, version constraints, and extras.
+    """Parse a Python requirements.txt file and extract package names, constraints, and pinned versions.
 
     Args:
-        content: Raw text content of requirements.txt (optional if file_path is provided).
-        file_path: Absolute file path to requirements.txt (optional if content is provided).
+        content: Raw text content (or line list) of requirements.txt. Prefer this over file_path on remote servers.
+        file_path: Local file path to requirements.txt (for local stdio servers only).
     """
-    payload = ParseRequirementsInput(content=content, file_path=file_path)
-    return parse_requirements(payload)
+    return _run_tool_sync(lambda: parse_requirements(ParseRequirementsInput(content=content, file_path=file_path)))
 
 
 # ---------------------------------------------------------------------------
-# Tool 2: parse_package_json
+# Tool 2: parse_package_json_manifest
 # ---------------------------------------------------------------------------
 @mcp.tool()
 def parse_package_json_manifest(
-    content: str | None = None,
+    content: str | dict[str, Any] | None = None,
     file_path: str | None = None,
     include_dev: bool = True,
 ) -> ParseResult:
     """Parse an npm package.json manifest to extract declared dependency constraints and groups.
 
     Args:
-        content: Raw JSON text of package.json (optional if file_path is provided).
-        file_path: Absolute file path to package.json (optional if content is provided).
+        content: Raw JSON string or parsed JSON object of package.json. Prefer this over file_path on remote servers.
+        file_path: Local file path to package.json (for local stdio servers only).
         include_dev: Whether to include devDependencies (default: True).
     """
-    payload = ParsePackageJsonInput(content=content, file_path=file_path, include_dev=include_dev)
-    return parse_package_json(payload)
+    return _run_tool_sync(
+        lambda: parse_package_json(ParsePackageJsonInput(content=content, file_path=file_path, include_dev=include_dev))
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -106,23 +126,63 @@ def parse_package_json_manifest(
 # ---------------------------------------------------------------------------
 @mcp.tool()
 def parse_lock_file(
-    content: str | None = None,
+    content: str | dict[str, Any] | None = None,
     file_path: str | None = None,
     max_depth: int = -1,
 ) -> ParseResult:
     """Parse an npm package-lock.json (v1, v2, or v3) to extract exact pinned versions for every installed package.
 
     Args:
-        content: Raw JSON text of package-lock.json (optional if file_path is provided).
-        file_path: Absolute file path to package-lock.json (optional if content is provided).
+        content: Raw JSON string or parsed JSON object of package-lock.json. Prefer this over file_path on remote servers.
+        file_path: Local file path to package-lock.json (for local stdio servers only).
         max_depth: Max dependency depth to traverse (-1 for unlimited).
     """
-    payload = ParseLockFileInput(content=content, file_path=file_path, max_depth=max_depth)
-    return parse_package_lock(payload)
+    return _run_tool_sync(
+        lambda: parse_package_lock(ParseLockFileInput(content=content, file_path=file_path, max_depth=max_depth))
+    )
 
 
 # ---------------------------------------------------------------------------
-# Tool 4: scan_vulnerabilities
+# Tool 4: parse_manifest (Auto-detect any Python or npm manifest/lockfile)
+# ---------------------------------------------------------------------------
+@mcp.tool()
+def parse_manifest(
+    content: str | dict[str, Any] | list[str] | None = None,
+    file_path: str | None = None,
+    filename: str | None = None,
+    ecosystem: Ecosystem | None = None,
+    include_dev: bool = True,
+    max_depth: int = -1,
+) -> ParseResult:
+    """Auto-detect and parse any Python or npm manifest/lockfile into package names and versions.
+
+    Supports requirements.txt, pyproject.toml (PEP 621/735/Poetry), uv.lock, poetry.lock,
+    package.json, package-lock.json (v1/v2/v3), yarn.lock (v1/Berry), and pnpm-lock.yaml.
+
+    Args:
+        content: Raw manifest text, line list, or parsed JSON object. Prefer this on remote servers.
+        file_path: Local file path (for local stdio servers only).
+        filename: Optional filename hint (e.g. 'pyproject.toml', 'yarn.lock', 'pnpm-lock.yaml').
+        ecosystem: Optional ecosystem hint ('npm' or 'pypi').
+        include_dev: Whether to include development dependencies (default: True).
+        max_depth: Maximum dependency depth for lockfiles (-1 for unlimited).
+    """
+    return _run_tool_sync(
+        lambda: run_parse_manifest(
+            ParseManifestInput(
+                content=content,
+                file_path=file_path,
+                filename=filename,
+                ecosystem=ecosystem,
+                include_dev=include_dev,
+                max_depth=max_depth,
+            )
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool 5: scan_vulnerabilities
 # ---------------------------------------------------------------------------
 @mcp.tool()
 async def scan_vulnerabilities(
@@ -151,7 +211,7 @@ async def scan_vulnerabilities(
 
 
 # ---------------------------------------------------------------------------
-# Tool 5: generate_vulnerability_report_md
+# Tool 6: generate_vulnerability_report_md
 # ---------------------------------------------------------------------------
 @mcp.tool()
 def generate_vulnerability_report_md(
@@ -159,50 +219,66 @@ def generate_vulnerability_report_md(
     output_path: str = "output/vulnerability-report.md",
     project_name: str = "Project",
     include_alternatives: bool = True,
+    include_clean_packages: bool = True,
 ) -> ReportOutput:
     """Generate a comprehensive Markdown compliance audit report from vulnerability scan results.
 
     Includes executive summary, clean packages table, vulnerable packages with CVE details,
-    remediation commands, and modern alternatives. Saves by default into the 'output/' folder.
+    remediation commands, and modern alternatives. Returns full Markdown in 'content' (write
+    that locally when using a remote MCP server).
 
     Args:
         scan_result: The complete ScanResult object returned by scan_vulnerabilities.
         output_path: Target path for markdown report (default: 'output/vulnerability-report.md').
         project_name: Title of the project to display in the header.
         include_alternatives: Whether to suggest replacement packages.
+        include_clean_packages: Whether to include clean packages with 0 CVEs (set false for CVE-only report).
     """
-    payload = ReportMdInput(
-        scan_result=scan_result,
-        output_path=output_path,
-        project_name=project_name,
-        include_alternatives=include_alternatives,
+    return _run_tool_sync(
+        lambda: generate_markdown_report(
+            ReportMdInput(
+                scan_result=scan_result,
+                output_path=output_path,
+                project_name=project_name,
+                include_alternatives=include_alternatives,
+                include_clean_packages=include_clean_packages,
+            )
+        )
     )
-    return generate_markdown_report(payload)
 
 
 # ---------------------------------------------------------------------------
-# Tool 6: generate_vulnerability_report_csv
+# Tool 7: generate_vulnerability_report_csv
 # ---------------------------------------------------------------------------
 @mcp.tool()
 def generate_vulnerability_report_csv(
     scan_result: ScanResult,
     output_path: str = "output/vulnerability-report.csv",
+    include_clean_packages: bool = True,
 ) -> ReportOutput:
     """Generate a 21-column Excel-compatible CSV audit report from vulnerability scan results.
 
     Contains one row per vulnerability, plus clean rows with status=CLEAN for verified zero-CVE packages.
-    Includes UTF-8 BOM encoding for Microsoft Excel. Saves by default into the 'output/' folder.
+    Returns full UTF-8 BOM CSV in 'content' (write that locally when using a remote MCP server).
 
     Args:
         scan_result: The complete ScanResult object returned by scan_vulnerabilities.
         output_path: Target path for CSV report (default: 'output/vulnerability-report.csv').
+        include_clean_packages: Whether to include clean packages with 0 CVEs (set false for CVE-only export).
     """
-    payload = ReportCsvInput(scan_result=scan_result, output_path=output_path)
-    return generate_csv_report(payload)
+    return _run_tool_sync(
+        lambda: generate_csv_report(
+            ReportCsvInput(
+                scan_result=scan_result,
+                output_path=output_path,
+                include_clean_packages=include_clean_packages,
+            )
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
-# Tool 7: suggest_alternatives
+# Tool 8: suggest_alternatives
 # ---------------------------------------------------------------------------
 @mcp.tool()
 async def suggest_alternatives(
@@ -223,7 +299,7 @@ async def suggest_alternatives(
 
 
 # ---------------------------------------------------------------------------
-# Tool 8: get_fix_guidance
+# Tool 9: get_fix_guidance
 # ---------------------------------------------------------------------------
 @mcp.tool()
 async def get_fix_guidance(
@@ -250,16 +326,42 @@ async def get_fix_guidance(
     return await generate_fix_guidance(client, payload)
 
 
+def build_dual_http_app(host: str = "0.0.0.0") -> Starlette:
+    """Create a combined ASGI app serving Streamable HTTP (/mcp), legacy SSE (/sse), and /health."""
+    http_app = mcp.streamable_http_app(host=host)
+    sse_app = mcp.sse_app(host=host)
+
+    existing_paths = {getattr(route, "path", None) for route in http_app.router.routes}
+    for route in sse_app.routes:
+        if getattr(route, "path", None) not in existing_paths:
+            http_app.router.routes.append(route)
+    return http_app
+
+
+def _run_dual_server(host: str, port: int) -> None:
+    """Run Uvicorn serving both /mcp Streamable HTTP and /sse legacy SSE transports."""
+    import uvicorn
+
+    app = build_dual_http_app(host=host)
+    config = uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        log_level=mcp.settings.log_level.lower(),
+    )
+    uvicorn.run(app, host=host, port=port, log_level=config.log_level)
+
+
 def main():
-    """Run the MCP server over stdio, SSE, or streamable-http for AI agent tool integration."""
+    """Run the MCP server over stdio, SSE, streamable-http, or dual HTTP+SSE for AI agent tool integration."""
     import argparse
 
     parser = argparse.ArgumentParser(description="KnowYourDeps MCP Server")
     parser.add_argument(
         "--transport",
-        choices=["stdio", "sse", "streamable-http"],
+        choices=["stdio", "sse", "streamable-http", "dual"],
         default="stdio",
-        help="Transport protocol: 'stdio' for CLI / desktop agents, 'sse' or 'streamable-http' for live web hosting (default: stdio)",
+        help="Transport protocol: 'stdio', 'sse', 'streamable-http', or 'dual' (/mcp + /sse) (default: stdio)",
     )
     parser.add_argument(
         "--host",
@@ -280,6 +382,8 @@ def main():
         mcp.run(transport="sse", host=args.host, port=args.port)
     elif args.transport == "streamable-http":
         mcp.run(transport="streamable-http", host=args.host, port=args.port)
+    elif args.transport == "dual":
+        _run_dual_server(host=args.host, port=args.port)
 
 
 if __name__ == "__main__":
