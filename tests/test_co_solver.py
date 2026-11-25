@@ -1,0 +1,417 @@
+"""Unit tests for multi-package topological co-solving and upgrade plan generation."""
+
+import json
+
+import httpx
+import pytest
+import respx
+
+from knowyourdeps.cache import cache
+from knowyourdeps.co_solver import generate_upgrade_plan
+from knowyourdeps.graph import ROOT_NODE, DependencyGraph
+from knowyourdeps.models import PackageScanResult, ScanResult, VulnerabilityRecord
+
+
+@pytest.fixture(autouse=True)
+def _clear_cache():
+    cache.clear()
+
+
+def _make_vuln(vid: str, severity: str = "HIGH") -> VulnerabilityRecord:
+    return VulnerabilityRecord(
+        id=vid,
+        cve_id=vid if vid.startswith("CVE-") else None,
+        severity=severity,  # type: ignore[arg-type]
+        title=f"Advisory {vid}",
+        affects_installed_version=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_co_solver_express_and_body_parser_worked_example():
+    with respx.mock() as mock:
+        mock.get("https://registry.npmjs.org/express").mock(
+            return_value=httpx.Response(200, json={"versions": {"4.17.1": {}, "4.21.1": {}, "5.0.1": {}}})
+        )
+        mock.get("https://registry.npmjs.org/express/4.21.1").mock(
+            return_value=httpx.Response(200, json={"dependencies": {"body-parser": "^1.20.3"}})
+        )
+        mock.get("https://registry.npmjs.org/body-parser").mock(
+            return_value=httpx.Response(200, json={"versions": {"1.19.0": {}, "1.20.3": {}, "2.0.1": {}}})
+        )
+        mock.get("https://registry.npmjs.org/body-parser/1.20.3").mock(
+            return_value=httpx.Response(200, json={"dependencies": {}})
+        )
+
+        def osv_batch(request: httpx.Request):
+            body = json.loads(request.content)
+            vulns_map = {
+                ("express", "4.17.1"): [{"id": "CVE-2024-29041"}],
+                ("body-parser", "1.19.0"): [{"id": "CVE-2024-45590"}],
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"vulns": vulns_map.get((q["package"]["name"], q["version"]), [])} for q in body["queries"]
+                    ]
+                },
+            )
+
+        mock.post("https://api.osv.dev/v1/querybatch").mock(side_effect=osv_batch)
+
+        g = DependencyGraph()
+        g.add_node("express", "4.17.1", "npm")
+        g.add_node("body-parser", "1.19.0", "npm")
+        g.add_edge(ROOT_NODE, "express", "^4.17.0", "dependencies", "npm")
+        g.add_edge("express", "body-parser", "^1.19.0", "dependencies", "npm")
+
+        scan = ScanResult(
+            scan_timestamp="2026-11-25T00:00:00Z",
+            total_packages_scanned=2,
+            total_vulnerabilities=2,
+            critical_count=0,
+            high_count=2,
+            medium_count=0,
+            low_count=0,
+            packages=[
+                PackageScanResult(
+                    name="express",
+                    version="4.17.1",
+                    ecosystem="npm",
+                    status="vulnerable",
+                    vulnerabilities=[_make_vuln("CVE-2024-29041")],
+                ),
+                PackageScanResult(
+                    name="body-parser",
+                    version="1.19.0",
+                    ecosystem="npm",
+                    status="vulnerable",
+                    vulnerabilities=[_make_vuln("CVE-2024-45590")],
+                ),
+            ],
+            vulnerable_packages=["express", "body-parser"],
+        )
+
+        async with httpx.AsyncClient() as client:
+            plan = await generate_upgrade_plan(client, scan, g, strategy="conservative")
+            assert plan.total_steps == 2
+            assert plan.total_cves_fixed == 2
+            assert plan.unresolvable == []
+            assert [s.package for s in plan.steps] == ["body-parser", "express"]
+            assert [s.to_version for s in plan.steps] == ["1.20.3", "4.21.1"]
+            assert plan.combined_upgrade_command == "npm install body-parser@1.20.3 express@4.21.1"
+
+
+@pytest.mark.asyncio
+async def test_co_solver_resolves_cascading_a_breaks_b_breaks_c():
+    with respx.mock() as mock:
+        mock.get("https://registry.npmjs.org/pkg-a").mock(
+            return_value=httpx.Response(200, json={"versions": {"1.0.0": {}, "2.0.0": {}}})
+        )
+        mock.get("https://registry.npmjs.org/pkg-a/2.0.0").mock(
+            return_value=httpx.Response(200, json={"dependencies": {}})
+        )
+        mock.get("https://registry.npmjs.org/pkg-b").mock(
+            return_value=httpx.Response(200, json={"versions": {"1.0.0": {}, "2.0.0": {}}})
+        )
+        mock.get("https://registry.npmjs.org/pkg-b/2.0.0").mock(
+            return_value=httpx.Response(200, json={"dependencies": {"pkg-a": "^2.0.0", "pkg-c": "^2.0.0"}})
+        )
+        mock.get("https://registry.npmjs.org/pkg-c").mock(
+            return_value=httpx.Response(200, json={"versions": {"1.0.0": {}, "2.0.0": {}}})
+        )
+        mock.get("https://registry.npmjs.org/pkg-c/2.0.0").mock(
+            return_value=httpx.Response(200, json={"dependencies": {}})
+        )
+        mock.post("https://api.osv.dev/v1/querybatch").mock(
+            side_effect=lambda req: httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"vulns": [{"id": "CVE-2024-1111"}]}
+                        if (q["package"]["name"] == "pkg-a" and q["version"] == "1.0.0")
+                        else {"vulns": []}
+                        for q in json.loads(req.content)["queries"]
+                    ]
+                },
+            )
+        )
+
+        g = DependencyGraph()
+        g.add_node("pkg-a", "1.0.0", "npm")
+        g.add_node("pkg-b", "1.0.0", "npm")
+        g.add_node("pkg-c", "1.0.0", "npm")
+        g.add_edge("pkg-b", "pkg-a", "^1.0.0", "dependencies", "npm")
+        g.add_edge("pkg-b", "pkg-c", "^1.0.0", "dependencies", "npm")
+
+        scan = ScanResult(
+            scan_timestamp="2026-11-25T00:00:00Z",
+            total_packages_scanned=3,
+            total_vulnerabilities=1,
+            critical_count=1,
+            high_count=0,
+            medium_count=0,
+            low_count=0,
+            packages=[
+                PackageScanResult(
+                    name="pkg-a",
+                    version="1.0.0",
+                    ecosystem="npm",
+                    status="vulnerable",
+                    vulnerabilities=[_make_vuln("CVE-2024-1111", severity="CRITICAL")],
+                )
+            ],
+            vulnerable_packages=["pkg-a"],
+        )
+
+        async with httpx.AsyncClient() as client:
+            plan = await generate_upgrade_plan(client, scan, g, strategy="conservative")
+            assert plan.total_steps == 3
+            assert plan.unresolvable == []
+            step_map = {s.package: s for s in plan.steps}
+            assert step_map["pkg-a"].to_version == "2.0.0"
+            assert step_map["pkg-b"].to_version == "2.0.0"
+            assert step_map["pkg-c"].to_version == "2.0.0"
+            # Leaves pkg-a and pkg-c appear BEFORE consumer pkg-b
+            orders = [s.package for s in plan.steps]
+            assert orders.index("pkg-a") < orders.index("pkg-b")
+            assert orders.index("pkg-c") < orders.index("pkg-b")
+
+
+@pytest.mark.asyncio
+async def test_co_solver_rejects_version_pulling_vulnerable_transitive_dep():
+    with respx.mock() as mock:
+        mock.get("https://registry.npmjs.org/parent").mock(
+            return_value=httpx.Response(200, json={"versions": {"1.0.0": {}, "1.1.0": {}, "1.2.0": {}}})
+        )
+        # 1.1.0 pulls bad-trans@1.0.0 (vulnerable); 1.2.0 drops bad-trans
+        mock.get("https://registry.npmjs.org/parent/1.1.0").mock(
+            return_value=httpx.Response(200, json={"dependencies": {"bad-trans": "^1.0.0"}})
+        )
+        mock.get("https://registry.npmjs.org/parent/1.2.0").mock(
+            return_value=httpx.Response(200, json={"dependencies": {}})
+        )
+        mock.get("https://registry.npmjs.org/bad-trans").mock(
+            return_value=httpx.Response(200, json={"versions": {"1.0.0": {}}})
+        )
+        mock.post("https://api.osv.dev/v1/querybatch").mock(
+            side_effect=lambda req: httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"vulns": [{"id": "CVE-2024-BAD"}]}
+                        if (
+                            (q["package"]["name"] == "parent" and q["version"] == "1.0.0")
+                            or (q["package"]["name"] == "bad-trans" and q["version"] == "1.0.0")
+                        )
+                        else {"vulns": []}
+                        for q in json.loads(req.content)["queries"]
+                    ]
+                },
+            )
+        )
+
+        g = DependencyGraph()
+        g.add_node("parent", "1.0.0", "npm")
+        scan = ScanResult(
+            scan_timestamp="2026-11-25T00:00:00Z",
+            total_packages_scanned=1,
+            total_vulnerabilities=1,
+            critical_count=0,
+            high_count=1,
+            medium_count=0,
+            low_count=0,
+            packages=[
+                PackageScanResult(
+                    name="parent",
+                    version="1.0.0",
+                    ecosystem="npm",
+                    status="vulnerable",
+                    vulnerabilities=[_make_vuln("CVE-2024-BAD")],
+                )
+            ],
+            vulnerable_packages=["parent"],
+        )
+
+        async with httpx.AsyncClient() as client:
+            plan = await generate_upgrade_plan(client, scan, g, strategy="conservative")
+            assert plan.total_steps == 1
+            assert plan.steps[0].to_version == "1.2.0"
+
+
+@pytest.mark.asyncio
+async def test_co_solver_minimal_strategy_and_unresolvable_alternatives():
+    with respx.mock() as mock:
+        # 'request' has NO patched version in registry -> unresolvable -> returns curated alternatives
+        mock.get("https://registry.npmjs.org/request").mock(
+            return_value=httpx.Response(200, json={"versions": {"2.88.2": {}}})
+        )
+        mock.get("https://registry.npmjs.org/undici").mock(
+            return_value=httpx.Response(
+                200,
+                json={"dist-tags": {"latest": "6.20.0"}, "license": "MIT", "versions": {"6.20.0": {}}},
+            )
+        )
+        mock.get("https://registry.npmjs.org/ky").mock(
+            return_value=httpx.Response(
+                200,
+                json={"dist-tags": {"latest": "1.7.0"}, "license": "MIT", "versions": {"1.7.0": {}}},
+            )
+        )
+        mock.get("https://api.npmjs.org/downloads/point/last-week/undici").mock(
+            return_value=httpx.Response(200, json={"downloads": 9000000})
+        )
+        mock.get("https://api.npmjs.org/downloads/point/last-week/ky").mock(
+            return_value=httpx.Response(200, json={"downloads": 1500000})
+        )
+        mock.post("https://api.osv.dev/v1/querybatch").mock(
+            side_effect=lambda req: httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"vulns": [{"id": "CVE-2023-28155"}]} if q["package"]["name"] == "request" else {"vulns": []}
+                        for q in json.loads(req.content)["queries"]
+                    ]
+                },
+            )
+        )
+
+        g = DependencyGraph()
+        g.add_node("request", "2.88.2", "npm")
+        g.add_node("low-risk-pkg", "1.0.0", "npm")
+
+        scan = ScanResult(
+            scan_timestamp="2026-11-25T00:00:00Z",
+            total_packages_scanned=2,
+            total_vulnerabilities=2,
+            critical_count=0,
+            high_count=1,
+            medium_count=1,
+            low_count=0,
+            packages=[
+                PackageScanResult(
+                    name="request",
+                    version="2.88.2",
+                    ecosystem="npm",
+                    status="vulnerable",
+                    vulnerabilities=[_make_vuln("CVE-2023-28155", severity="HIGH")],
+                ),
+                PackageScanResult(
+                    name="low-risk-pkg",
+                    version="1.0.0",
+                    ecosystem="npm",
+                    status="vulnerable",
+                    vulnerabilities=[_make_vuln("CVE-2024-MED", severity="MEDIUM")],
+                ),
+            ],
+            vulnerable_packages=["request", "low-risk-pkg"],
+        )
+
+        async with httpx.AsyncClient() as client:
+            plan = await generate_upgrade_plan(client, scan, g, strategy="minimal")
+            assert plan.risk_level == "high"
+            assert any("strategy='minimal'" in w for w in plan.warnings)
+            assert len(plan.unresolvable) == 1
+            assert plan.unresolvable[0].package == "request"
+            alt_names = [a.name for a in plan.unresolvable[0].alternatives]
+            assert "undici" in alt_names
+            assert plan.unresolvable[0].alternatives[0].security_status == "safe"
+
+
+@pytest.mark.asyncio
+async def test_alternatives_and_fix_guidance_verify_compatibility():
+    from knowyourdeps.alternatives import get_alternatives
+    from knowyourdeps.fix_guidance import generate_fix_guidance
+    from knowyourdeps.models import FixGuidanceInput, PackageTarget, SuggestAlternativesInput
+
+    with respx.mock() as mock:
+        # 'es-toolkit' is clean and compatible; 'radash' requires typescript@^5.0 (conflicts with installed 4.9.5)
+        mock.get("https://registry.npmjs.org/es-toolkit").mock(
+            return_value=httpx.Response(
+                200,
+                json={"dist-tags": {"latest": "1.20.0"}, "license": "MIT", "versions": {"1.20.0": {"dist": {}}}},
+            )
+        )
+        mock.get("https://registry.npmjs.org/radash").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "dist-tags": {"latest": "12.0.0"},
+                    "license": "MIT",
+                    "versions": {"12.0.0": {"dependencies": {"typescript": "^5.0.0"}, "dist": {}}},
+                },
+            )
+        )
+        mock.get("https://api.npmjs.org/downloads/point/last-week/es-toolkit").mock(
+            return_value=httpx.Response(200, json={"downloads": 500000})
+        )
+        mock.get("https://api.npmjs.org/downloads/point/last-week/radash").mock(
+            return_value=httpx.Response(200, json={"downloads": 900000})
+        )
+        # Fix guidance targets express -> 4.21.1 requiring body-parser ^1.20.3 against installed 1.19.0
+        mock.get("https://registry.npmjs.org/express").mock(
+            return_value=httpx.Response(200, json={"versions": {"4.17.1": {}, "4.21.1": {}}})
+        )
+        mock.get("https://registry.npmjs.org/express/4.21.1").mock(
+            return_value=httpx.Response(200, json={"dependencies": {"body-parser": "^1.20.3"}})
+        )
+        mock.get("https://registry.npmjs.org/body-parser").mock(
+            return_value=httpx.Response(200, json={"versions": {"1.19.0": {}, "1.20.3": {}}})
+        )
+        mock.get("https://registry.npmjs.org/body-parser/1.20.3").mock(
+            return_value=httpx.Response(200, json={"dependencies": {}})
+        )
+        mock.get("https://registry.npmjs.org/body-parser/1.19.0").mock(
+            return_value=httpx.Response(200, json={"dependencies": {}})
+        )
+        mock.get("https://registry.npmjs.org/express/4.17.1").mock(
+            return_value=httpx.Response(200, json={"dependencies": {"body-parser": "^1.19.0"}})
+        )
+        mock.post("https://api.osv.dev/v1/querybatch").mock(
+            side_effect=lambda req: httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"vulns": [{"id": "CVE-2024-29041"}]}
+                        if (q["package"]["name"] == "express" and q["version"] == "4.17.1")
+                        else {"vulns": []}
+                        for q in json.loads(req.content)["queries"]
+                    ]
+                },
+            )
+        )
+        mock.get("https://api.osv.dev/v1/vulns/CVE-2024-29041").mock(
+            return_value=httpx.Response(200, json={"id": "CVE-2024-29041", "affected": []})
+        )
+
+        async with httpx.AsyncClient() as client:
+            alts = await get_alternatives(
+                client,
+                SuggestAlternativesInput(
+                    name="lodash",
+                    ecosystem="npm",
+                    limit=2,
+                    installed_packages=[PackageTarget(name="typescript", version="4.9.5", ecosystem="npm")],
+                ),
+            )
+            # Despite radash having more downloads, compatible es-toolkit ranks first
+            assert alts[0].name == "es-toolkit"
+            assert alts[0].compatible_with_project is True
+            rad = next(a for a in alts if a.name == "radash")
+            assert rad.compatible_with_project is False
+            assert "typescript ^5.0.0" in (rad.incompatibility_reason or "")
+
+            guidance = await generate_fix_guidance(
+                client,
+                FixGuidanceInput(
+                    package_name="express",
+                    current_version="4.17.1",
+                    ecosystem="npm",
+                    vulnerability_id="CVE-2024-29041",
+                    installed_packages=[PackageTarget(name="body-parser", version="1.19.0", ecosystem="npm")],
+                ),
+            )
+            assert guidance.fixed_version == "4.21.1"
+            assert guidance.breaking_changes is True
+            assert any("body-parser" in n for n in guidance.compatibility_notes)

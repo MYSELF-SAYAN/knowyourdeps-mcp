@@ -7,13 +7,16 @@ import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, status
 
 from knowyourdeps.alternatives import get_alternatives
+from knowyourdeps.co_solver import generate_upgrade_plan
 from knowyourdeps.config import settings
 from knowyourdeps.fix_guidance import generate_fix_guidance
+from knowyourdeps.graph import build_dependency_graph
 from knowyourdeps.http_client import close_http_client, get_http_client
 from knowyourdeps.models import (
     AlternativePackage,
     FixGuidance,
     FixGuidanceInput,
+    PackageTarget,
     ParseLockFileInput,
     ParseManifestInput,
     ParsePackageJsonInput,
@@ -22,9 +25,15 @@ from knowyourdeps.models import (
     ReportCsvInput,
     ReportMdInput,
     ReportOutput,
+    ResolveSafeUpgradeInput,
+    SafeVersionResult,
     ScanInput,
     ScanResult,
+    SimulateUpgradeInput,
+    SimulationResult,
     SuggestAlternativesInput,
+    UpgradePlan,
+    UpgradePlanInput,
 )
 from knowyourdeps.parsers import (
     parse_manifest,
@@ -33,6 +42,8 @@ from knowyourdeps.parsers import (
     parse_requirements,
 )
 from knowyourdeps.reporters import generate_csv_report, generate_markdown_report
+from knowyourdeps.resolver import find_best_safe_version
+from knowyourdeps.simulator import simulate_upgrade
 
 
 @asynccontextmanager
@@ -172,6 +183,75 @@ async def api_fix_guidance(
     """Generate concrete CLI upgrade commands and step-by-step remediation advice."""
     client = get_http_client()
     return await generate_fix_guidance(client, payload)
+
+
+@app.post("/api/resolve", response_model=SafeVersionResult, tags=["Remediation"])
+async def api_resolve_safe_upgrade(
+    payload: ResolveSafeUpgradeInput,
+    _auth: Annotated[str | None, Depends(verify_api_key)] = None,
+):
+    """Resolve the safest CVE-free upgrade compatible with all installed consumer constraints."""
+    client = get_http_client()
+    graph = await build_dependency_graph(
+        packages=payload.installed_packages,
+        lockfile_content=payload.lockfile_content,
+        manifest_content=payload.manifest_content,
+        client=client,
+        populate_from_registry=True,
+    )
+    graph.add_node(payload.package_name, payload.current_version, payload.ecosystem)
+    return await find_best_safe_version(
+        client,
+        payload.package_name,
+        payload.current_version,
+        payload.ecosystem,
+        graph=graph,
+    )
+
+
+@app.post("/api/simulate", response_model=SimulationResult, tags=["Remediation"])
+async def api_simulate_upgrade(
+    payload: SimulateUpgradeInput,
+    _auth: Annotated[str | None, Depends(verify_api_key)] = None,
+):
+    """Simulate an upgrade and report broken consumers, broken dependencies, new CVEs, and cascades."""
+    client = get_http_client()
+    graph = await build_dependency_graph(
+        packages=payload.installed_packages,
+        lockfile_content=payload.lockfile_content,
+        client=client,
+        populate_from_registry=True,
+    )
+    graph.add_node(payload.package_name, payload.current_version, payload.ecosystem)
+    return await simulate_upgrade(
+        client,
+        payload.package_name,
+        payload.current_version,
+        payload.target_version,
+        payload.ecosystem,
+        graph,
+    )
+
+
+@app.post("/api/plan", response_model=UpgradePlan, tags=["Remediation"])
+async def api_upgrade_plan(
+    payload: UpgradePlanInput,
+    _auth: Annotated[str | None, Depends(verify_api_key)] = None,
+):
+    """Generate a non-breaking, topologically ordered multi-package upgrade plan."""
+    client = get_http_client()
+    targets = [
+        PackageTarget(name=p.name, version=p.version, ecosystem=p.ecosystem, group=p.group)
+        for p in payload.scan_result.packages
+    ]
+    graph = await build_dependency_graph(
+        packages=targets,
+        lockfile_content=payload.lockfile_content,
+        manifest_content=payload.manifest_content,
+        client=client,
+        populate_from_registry=True,
+    )
+    return await generate_upgrade_plan(client, payload.scan_result, graph, strategy=payload.strategy)
 
 
 def start():

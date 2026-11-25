@@ -174,12 +174,19 @@ class AlternativePackage(BaseModel):
     security_status: Literal["safe", "vulnerable", "unknown"] = "unknown"
     known_cves: int = 0
     reason: str = ""
+    compatible_with_project: bool = True
+    incompatibility_reason: str | None = None
+    last_published: str | None = None
+    engines: dict[str, str] | None = None
 
 
 class SuggestAlternativesInput(BaseModel):
     name: str = Field(..., description="Target package name")
     ecosystem: Ecosystem = Field("npm", description="Ecosystem: npm or pypi")
     limit: int = Field(5, ge=1, le=20, description="Max recommendations to return")
+    installed_packages: list[PackageTarget] | None = Field(
+        None, description="Optional installed packages to check project compatibility against"
+    )
 
 
 class FixGuidanceInput(BaseModel):
@@ -187,6 +194,9 @@ class FixGuidanceInput(BaseModel):
     current_version: str
     ecosystem: Ecosystem
     vulnerability_id: str
+    installed_packages: list[PackageTarget] | None = Field(
+        None, description="Optional installed packages for graph-aware safe upgrade verification"
+    )
 
 
 class FixGuidance(BaseModel):
@@ -198,6 +208,119 @@ class FixGuidance(BaseModel):
     breaking_changes: bool = False
     steps: list[str] = Field(default_factory=list)
     references: list[str] = Field(default_factory=list)
+    compatibility_notes: list[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Dependency Resolution, Simulation & Upgrade Planning
+# ---------------------------------------------------------------------------
+class BrokenConsumer(BaseModel):
+    package: str
+    current_version: str
+    constraint: str
+    required_by: str
+
+
+class NewTransitiveDep(BaseModel):
+    name: str
+    version: str
+    ecosystem: Ecosystem
+    has_cves: bool = False
+    cve_ids: list[str] = Field(default_factory=list)
+
+
+class CascadeStep(BaseModel):
+    package: str
+    from_version: str
+    to_version: str | None = None
+    reason: str
+
+
+class SimulationResult(BaseModel):
+    package: str
+    from_version: str
+    to_version: str
+    is_safe: bool
+    broken_consumers: list[BrokenConsumer] = Field(default_factory=list)
+    broken_dependencies: list[BrokenConsumer] = Field(default_factory=list)
+    new_transitive_deps: list[NewTransitiveDep] = Field(default_factory=list)
+    new_cves_introduced: list[str] = Field(default_factory=list)
+    cascading_chain: list[CascadeStep] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
+class SafeVersionResult(BaseModel):
+    package: str
+    current_version: str
+    ecosystem: Ecosystem = "npm"
+    best_safe_version: str | None = None
+    is_cve_free: bool = False
+    satisfies_all_consumers: bool = False
+    breaking_changes: bool = False
+    all_cve_free_versions: list[str] = Field(default_factory=list)
+    constraint_violations: list[str] = Field(default_factory=list)
+    upgrade_command: str = ""
+    notes: list[str] = Field(default_factory=list)
+
+
+class UpgradeStep(BaseModel):
+    order: int
+    package: str
+    ecosystem: Ecosystem = "npm"
+    from_version: str
+    to_version: str
+    reason: str
+    upgrade_command: str
+    rollback_command: str
+    risk: Literal["none", "low", "medium", "high"] = "low"
+    cves_fixed: list[str] = Field(default_factory=list)
+    breaking_changes: bool = False
+
+
+class UnresolvablePackage(BaseModel):
+    package: str
+    current_version: str
+    ecosystem: Ecosystem = "npm"
+    reason: str
+    suggestion: str
+    alternatives: list[AlternativePackage] = Field(default_factory=list)
+
+
+class UpgradePlan(BaseModel):
+    strategy: str
+    total_steps: int
+    total_cves_fixed: int
+    risk_level: Literal["none", "low", "medium", "high"]
+    steps: list[UpgradeStep] = Field(default_factory=list)
+    unresolvable: list[UnresolvablePackage] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    combined_upgrade_command: str = ""
+    execution_order_note: str = ""
+
+
+class ResolveSafeUpgradeInput(BaseModel):
+    package_name: str
+    current_version: str
+    ecosystem: Ecosystem = "npm"
+    installed_packages: list[PackageTarget] | None = None
+    lockfile_content: JsonContent | list[str] | None = None
+    manifest_content: JsonContent | list[str] | None = None
+
+
+class SimulateUpgradeInput(BaseModel):
+    package_name: str
+    current_version: str
+    target_version: str
+    ecosystem: Ecosystem = "npm"
+    installed_packages: list[PackageTarget] | None = None
+    lockfile_content: JsonContent | list[str] | None = None
+
+
+class UpgradePlanInput(BaseModel):
+    scan_result: ScanResult
+    lockfile_content: JsonContent | list[str] | None = None
+    manifest_content: JsonContent | list[str] | None = None
+    strategy: Literal["conservative", "aggressive", "minimal"] = "conservative"
 
 
 # ---------------------------------------------------------------------------

@@ -3,7 +3,7 @@
 Exposes dependency manifest parsers, vulnerability scanning, and reporting tools for AI agents.
 """
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
@@ -14,13 +14,16 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from knowyourdeps.alternatives import get_alternatives
+from knowyourdeps.co_solver import generate_upgrade_plan
 from knowyourdeps.fix_guidance import generate_fix_guidance
+from knowyourdeps.graph import build_dependency_graph
 from knowyourdeps.http_client import get_http_client
 from knowyourdeps.models import (
     AlternativePackage,
     Ecosystem,
     FixGuidance,
     FixGuidanceInput,
+    JsonContent,
     PackageTarget,
     ParseLockFileInput,
     ParseManifestInput,
@@ -30,9 +33,12 @@ from knowyourdeps.models import (
     ReportCsvInput,
     ReportMdInput,
     ReportOutput,
+    SafeVersionResult,
     ScanInput,
     ScanResult,
+    SimulationResult,
     SuggestAlternativesInput,
+    UpgradePlan,
 )
 from knowyourdeps.parsers import (
     parse_manifest as run_parse_manifest,
@@ -43,17 +49,19 @@ from knowyourdeps.parsers import (
     parse_requirements,
 )
 from knowyourdeps.reporters import generate_csv_report, generate_markdown_report
+from knowyourdeps.resolver import find_best_safe_version
+from knowyourdeps.simulator import simulate_upgrade
 
 # Initialize the Model Context Protocol Server
 mcp = MCPServer(
     name="knowyourdeps",
-    description="Dependency security intelligence, multi-engine CVE scanner, and compliance reporting engine.",
-    instructions="""Use this server to perform comprehensive dependency security audits:
+    description="Dependency security intelligence, non-breaking upgrade planner, multi-engine CVE scanner, and compliance reporting engine.",
+    instructions="""Use this server to perform comprehensive dependency security audits and safe remediation planning:
 1. Parse dependency manifests and lockfiles (requirements.txt, pyproject.toml, uv.lock, poetry.lock, package.json, package-lock.json, yarn.lock, pnpm-lock.yaml).
    NOTE: When connected to a remote cloud MCP endpoint, read files locally and pass text or JSON via 'content' (the remote server cannot read local disk 'file_path' values).
 2. Scan packages and exact versions against OSV.dev, deps.dev, NVD, and GitHub Advisories.
-3. Generate detailed human-readable Markdown reports (with clean packages, affected CVEs, fix guidance, and alternatives).
-4. Generate machine-readable 21-column CSV reports with UTF-8 BOM encoding for compliance and Excel review.
+3. Resolve safest CVE-free compatible upgrades (resolve_safe_upgrade), preview breakage chains (simulate_upgrade_impact), and generate ordered non-breaking multi-package upgrade plans (get_upgrade_plan).
+4. Generate detailed Markdown reports and 21-column UTF-8 BOM CSV reports for compliance review.
 """,
 )
 
@@ -62,6 +70,16 @@ def _run_tool_sync[T](fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
     """Execute a synchronous tool handler and convert user-facing errors into explicit ToolErrors."""
     try:
         return fn(*args, **kwargs)
+    except ToolError:
+        raise
+    except (FileNotFoundError, IsADirectoryError, ValueError, TypeError, ValidationError) as exc:
+        raise ToolError(str(exc)) from exc
+
+
+async def _run_tool_async[T](fn: Callable[..., Awaitable[T]], *args: Any, **kwargs: Any) -> T:
+    """Execute an async tool handler and convert user-facing validation errors into explicit ToolErrors."""
+    try:
+        return await fn(*args, **kwargs)
     except ToolError:
         raise
     except (FileNotFoundError, IsADirectoryError, ValueError, TypeError, ValidationError) as exc:
@@ -285,6 +303,7 @@ async def suggest_alternatives(
     name: str,
     ecosystem: Literal["npm", "pypi"] = "npm",
     limit: int = 5,
+    installed_packages: list[PackageTarget] | None = None,
 ) -> list[AlternativePackage]:
     """Find safe, modern, actively maintained drop-in package replacements for a vulnerable dependency.
 
@@ -292,10 +311,20 @@ async def suggest_alternatives(
         name: Target package name (e.g. 'lodash', 'request', 'moment').
         ecosystem: Ecosystem ('npm' or 'pypi').
         limit: Maximum number of suggestions to return (1-20).
+        installed_packages: Optional installed packages to check dependency compatibility against.
     """
     client = get_http_client()
-    payload = SuggestAlternativesInput(name=name, ecosystem=ecosystem, limit=limit)
-    return await get_alternatives(client, payload)
+    return await _run_tool_async(
+        lambda: get_alternatives(
+            client,
+            SuggestAlternativesInput(
+                name=name,
+                ecosystem=ecosystem,
+                limit=limit,
+                installed_packages=installed_packages,
+            ),
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -307,23 +336,145 @@ async def get_fix_guidance(
     current_version: str,
     ecosystem: Literal["npm", "pypi"] = "npm",
     vulnerability_id: str = "",
+    installed_packages: list[PackageTarget] | None = None,
 ) -> FixGuidance:
-    """Generate exact CLI upgrade commands and step-by-step remediation instructions for an advisory.
+    """Generate exact CLI upgrade commands and dependency-aware remediation instructions for an advisory.
 
     Args:
         package_name: Package name requiring remediation.
         current_version: Currently installed version.
         ecosystem: Ecosystem ('npm' or 'pypi').
         vulnerability_id: Target CVE or GHSA identifier.
+        installed_packages: Optional installed packages for compatibility checking.
     """
     client = get_http_client()
-    payload = FixGuidanceInput(
-        package_name=package_name,
-        current_version=current_version,
-        ecosystem=ecosystem,
-        vulnerability_id=vulnerability_id,
+    return await _run_tool_async(
+        lambda: generate_fix_guidance(
+            client,
+            FixGuidanceInput(
+                package_name=package_name,
+                current_version=current_version,
+                ecosystem=ecosystem,
+                vulnerability_id=vulnerability_id,
+                installed_packages=installed_packages,
+            ),
+        )
     )
-    return await generate_fix_guidance(client, payload)
+
+
+# ---------------------------------------------------------------------------
+# Tool 10: resolve_safe_upgrade
+# ---------------------------------------------------------------------------
+@mcp.tool()
+async def resolve_safe_upgrade(
+    package_name: str,
+    current_version: str,
+    ecosystem: Literal["npm", "pypi"] = "npm",
+    installed_packages: list[PackageTarget] | None = None,
+    lockfile_content: JsonContent | list[str] | None = None,
+    manifest_content: JsonContent | list[str] | None = None,
+) -> SafeVersionResult:
+    """Find the highest version of a package that is CVE-free AND compatible with all consumer constraints.
+
+    Args:
+        package_name: Package to upgrade.
+        current_version: Currently installed version.
+        ecosystem: 'npm' or 'pypi'.
+        installed_packages: Other packages in the project (for constraint checking).
+        lockfile_content: Optional full lockfile content (text or JSON dict) to build the dependency graph.
+        manifest_content: Optional manifest content (package.json / pyproject.toml / requirements.txt).
+    """
+
+    async def _run() -> SafeVersionResult:
+        client = get_http_client()
+        graph = await build_dependency_graph(
+            packages=installed_packages,
+            lockfile_content=lockfile_content,
+            manifest_content=manifest_content,
+            client=client,
+            populate_from_registry=True,
+        )
+        graph.add_node(package_name, current_version, ecosystem)
+        return await find_best_safe_version(client, package_name, current_version, ecosystem, graph=graph)
+
+    return await _run_tool_async(_run)
+
+
+# ---------------------------------------------------------------------------
+# Tool 11: simulate_upgrade_impact
+# ---------------------------------------------------------------------------
+@mcp.tool()
+async def simulate_upgrade_impact(
+    package_name: str,
+    current_version: str,
+    target_version: str,
+    ecosystem: Literal["npm", "pypi"] = "npm",
+    installed_packages: list[PackageTarget] | None = None,
+    lockfile_content: JsonContent | list[str] | None = None,
+) -> SimulationResult:
+    """Preview what happens when upgrading a package — reports broken consumers, broken dependencies, new CVEs, and cascades.
+
+    Args:
+        package_name: Package to simulate upgrading.
+        current_version: Currently installed version.
+        target_version: Candidate target version.
+        ecosystem: 'npm' or 'pypi'.
+        installed_packages: Other packages installed in the project.
+        lockfile_content: Optional lockfile content (text or JSON dict) to populate constraints accurately.
+    """
+
+    async def _run() -> SimulationResult:
+        client = get_http_client()
+        graph = await build_dependency_graph(
+            packages=installed_packages,
+            lockfile_content=lockfile_content,
+            client=client,
+            populate_from_registry=True,
+        )
+        graph.add_node(package_name, current_version, ecosystem)
+        return await simulate_upgrade(client, package_name, current_version, target_version, ecosystem, graph)
+
+    return await _run_tool_async(_run)
+
+
+# ---------------------------------------------------------------------------
+# Tool 12: get_upgrade_plan
+# ---------------------------------------------------------------------------
+@mcp.tool()
+async def get_upgrade_plan(
+    scan_result: ScanResult,
+    lockfile_content: JsonContent | list[str] | None = None,
+    manifest_content: JsonContent | list[str] | None = None,
+    strategy: Literal["conservative", "aggressive", "minimal"] = "conservative",
+) -> UpgradePlan:
+    """Generate a complete, ordered, non-breaking multi-package upgrade plan for all vulnerable dependencies.
+
+    Resolves cascading conflicts (A -> B -> C), excludes versions with known CVEs or vulnerable new transitive deps,
+    and attaches vetted alternatives when no conflict-free upgrade exists.
+
+    Args:
+        scan_result: Output returned by scan_vulnerabilities.
+        lockfile_content: Optional lockfile content (text or JSON dict) for accurate constraint graph construction.
+        manifest_content: Optional manifest (package.json / pyproject.toml / requirements.txt) for project bounds.
+        strategy: 'conservative' (smallest safe bump), 'aggressive' (latest compatible CVE-free), or 'minimal' (CRITICAL/HIGH only).
+    """
+
+    async def _run() -> UpgradePlan:
+        client = get_http_client()
+        targets = [
+            PackageTarget(name=p.name, version=p.version, ecosystem=p.ecosystem, group=p.group)
+            for p in scan_result.packages
+        ]
+        graph = await build_dependency_graph(
+            packages=targets,
+            lockfile_content=lockfile_content,
+            manifest_content=manifest_content,
+            client=client,
+            populate_from_registry=True,
+        )
+        return await generate_upgrade_plan(client, scan_result, graph, strategy=strategy)
+
+    return await _run_tool_async(_run)
 
 
 def build_dual_http_app(host: str = "0.0.0.0") -> Starlette:

@@ -107,3 +107,162 @@ def test_api_alternatives():
     assert isinstance(data, list)
     assert len(data) >= 1
     assert data[0]["name"] in ["es-toolkit", "radash"]
+
+
+async def test_mcp_lists_all_12_tools_and_runs_new_remediation_tools():
+    tools = await mcp.list_tools()
+    names = {t.name for t in tools}
+    assert {"resolve_safe_upgrade", "simulate_upgrade_impact", "get_upgrade_plan"}.issubset(names)
+    assert len(names) == 12
+
+    import json
+
+    import httpx
+    import respx
+
+    from knowyourdeps.cache import cache
+
+    cache.clear()
+    with respx.mock() as mock:
+        mock.get("https://registry.npmjs.org/express").mock(
+            return_value=httpx.Response(200, json={"versions": {"4.17.1": {}, "4.21.1": {}}})
+        )
+        mock.get("https://registry.npmjs.org/express/4.21.1").mock(
+            return_value=httpx.Response(200, json={"dependencies": {"body-parser": "^1.20.3"}})
+        )
+        mock.get("https://registry.npmjs.org/body-parser").mock(
+            return_value=httpx.Response(200, json={"versions": {"1.19.0": {}, "1.20.3": {}}})
+        )
+        mock.get("https://registry.npmjs.org/body-parser/1.20.3").mock(
+            return_value=httpx.Response(200, json={"dependencies": {}})
+        )
+        mock.post("https://api.osv.dev/v1/querybatch").mock(
+            side_effect=lambda req: httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"vulns": [{"id": "CVE-2024-29041"}]}
+                        if (q["package"]["name"] == "express" and q["version"] == "4.17.1")
+                        else (
+                            {"vulns": [{"id": "CVE-2024-45590"}]}
+                            if (q["package"]["name"] == "body-parser" and q["version"] == "1.19.0")
+                            else {"vulns": []}
+                        )
+                        for q in json.loads(req.content)["queries"]
+                    ]
+                },
+            )
+        )
+
+        lock_payload = {
+            "name": "demo-app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"name": "demo-app", "version": "1.0.0", "dependencies": {"express": "^4.17.0"}},
+                "node_modules/express": {"version": "4.17.1", "dependencies": {"body-parser": "^1.19.0"}},
+                "node_modules/body-parser": {"version": "1.19.0"},
+            },
+        }
+
+        res_resolve = await mcp.call_tool(
+            "resolve_safe_upgrade",
+            {
+                "package_name": "express",
+                "current_version": "4.17.1",
+                "ecosystem": "npm",
+                "lockfile_content": lock_payload,
+            },
+        )
+        assert not res_resolve.is_error
+        assert res_resolve.structured_content["best_safe_version"] == "4.21.1"
+
+        res_sim = await mcp.call_tool(
+            "simulate_upgrade_impact",
+            {
+                "package_name": "express",
+                "current_version": "4.17.1",
+                "target_version": "4.21.1",
+                "ecosystem": "npm",
+                "lockfile_content": lock_payload,
+            },
+        )
+        assert not res_sim.is_error
+        assert res_sim.structured_content["is_safe"] is False
+        assert res_sim.structured_content["broken_dependencies"][0]["package"] == "body-parser"
+
+        res_plan = await mcp.call_tool(
+            "get_upgrade_plan",
+            {
+                "scan_result": {
+                    "scan_timestamp": "2026-11-25T00:00:00Z",
+                    "total_packages_scanned": 2,
+                    "total_vulnerabilities": 2,
+                    "critical_count": 0,
+                    "high_count": 2,
+                    "medium_count": 0,
+                    "low_count": 0,
+                    "packages": [
+                        {
+                            "name": "express",
+                            "version": "4.17.1",
+                            "ecosystem": "npm",
+                            "status": "vulnerable",
+                            "vulnerabilities": [
+                                {
+                                    "id": "CVE-2024-29041",
+                                    "severity": "HIGH",
+                                    "title": "XSS",
+                                    "affects_installed_version": True,
+                                }
+                            ],
+                        },
+                        {
+                            "name": "body-parser",
+                            "version": "1.19.0",
+                            "ecosystem": "npm",
+                            "status": "vulnerable",
+                            "vulnerabilities": [
+                                {
+                                    "id": "CVE-2024-45590",
+                                    "severity": "HIGH",
+                                    "title": "DoS",
+                                    "affects_installed_version": True,
+                                }
+                            ],
+                        },
+                    ],
+                },
+                "lockfile_content": lock_payload,
+                "strategy": "conservative",
+            },
+        )
+        assert not res_plan.is_error
+        assert [s["package"] for s in res_plan.structured_content["steps"]] == ["body-parser", "express"]
+        assert [s["to_version"] for s in res_plan.structured_content["steps"]] == ["1.20.3", "4.21.1"]
+
+        cache.clear()
+        api_res = client.post(
+            "/api/resolve",
+            json={
+                "package_name": "express",
+                "current_version": "4.17.1",
+                "ecosystem": "npm",
+                "lockfile_content": lock_payload,
+            },
+        )
+        assert api_res.status_code == 200
+        assert api_res.json()["best_safe_version"] == "4.21.1"
+
+        api_sim = client.post(
+            "/api/simulate",
+            json={
+                "package_name": "express",
+                "current_version": "4.17.1",
+                "target_version": "4.21.1",
+                "ecosystem": "npm",
+                "lockfile_content": lock_payload,
+            },
+        )
+        assert api_sim.status_code == 200
+        assert api_sim.json()["is_safe"] is False

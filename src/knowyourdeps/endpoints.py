@@ -11,6 +11,7 @@ from urllib.parse import quote
 # ---------------------------------------------------------------------------
 OSV_BASE_URL: str = "https://api.osv.dev/v1"
 OSV_QUERY_ENDPOINT: str = f"{OSV_BASE_URL}/query"
+OSV_QUERYBATCH_ENDPOINT: str = f"{OSV_BASE_URL}/querybatch"
 OSV_VULNS_ENDPOINT: str = f"{OSV_BASE_URL}/vulns"
 OSV_WEB_URL: str = "https://osv.dev/vulnerability"
 

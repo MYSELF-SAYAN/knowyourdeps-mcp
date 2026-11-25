@@ -169,3 +169,139 @@ def parse_fixed_version(
                 if event.get("fixed"):
                     return event["fixed"]
     return None
+
+
+def parse_npm_semver(version: str) -> tuple[int, int, int, tuple[int | str, ...], bool] | None:
+    """Parse an npm SemVer 2.0.0 version into (major, minor, patch, prerelease_parts, is_prerelease)."""
+    cleaned = version.strip().lstrip("v=").split("+", 1)[0]
+    match = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$", cleaned)
+    if not match:
+        return None
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    pre_raw = match.group(4)
+    if not pre_raw:
+        return (major, minor, patch, (), False)
+    parts: list[int | str] = []
+    for part in pre_raw.split("."):
+        parts.append(int(part) if part.isdigit() else part)
+    return (major, minor, patch, tuple(parts), True)
+
+
+def compare_npm_semver(v1: str, v2: str) -> int:
+    """Compare two npm versions strictly following SemVer 2.0.0 precedence."""
+    p1 = parse_npm_semver(v1)
+    p2 = parse_npm_semver(v2)
+    if p1 is None or p2 is None:
+        return compare_semver(v1, v2)
+
+    if p1[:3] != p2[:3]:
+        return -1 if p1[:3] < p2[:3] else 1
+
+    # Stable releases sort higher than prereleases of the same X.Y.Z
+    if not p1[4] and not p2[4]:
+        return 0
+    if not p1[4]:
+        return 1
+    if not p2[4]:
+        return -1
+
+    for a, b in zip(p1[3], p2[3]):
+        if type(a) is type(b):
+            if a != b:
+                return -1 if a < b else 1  # type: ignore[operator]
+        else:
+            # SemVer 2.0.0: numeric identifiers always have lower precedence than non-numeric
+            return -1 if isinstance(a, int) else 1
+
+    if len(p1[3]) != len(p2[3]):
+        return -1 if len(p1[3]) < len(p2[3]) else 1
+    return 0
+
+
+def compare_ecosystem_versions(v1: str, v2: str, ecosystem: str) -> int:
+    """Compare two versions using npm SemVer 2.0.0 or Python PEP 440 semantics."""
+    if ecosystem == "npm":
+        return compare_npm_semver(v1, v2)
+    return compare_semver(v1, v2)
+
+
+def is_prerelease_version(version: str, ecosystem: str = "npm") -> bool:
+    """Return True if the version string denotes a pre-release, canary, alpha, beta, or rc build."""
+    clean = version.strip().lstrip("v=")
+    if ecosystem == "npm":
+        parsed = parse_npm_semver(clean)
+        if parsed is not None:
+            return parsed[4]
+        return "-" in clean
+    try:
+        return Version(clean).is_prerelease
+    except InvalidVersion:
+        return bool(re.search(r"(?:a|b|rc|alpha|beta|dev|canary|pre)\d*", clean, re.IGNORECASE))
+
+
+def expand_caret_range(raw_version: str) -> tuple[str, str] | None:
+    """Expand a caret version like '1.2.3', '0.2.3', '0.0.3', or '1.2' into (>=lower, <upper) bounds."""
+    clean = raw_version.strip().lstrip("^v=").split("+", 1)[0]
+    core, *pre_split = clean.split("-", 1)
+    pre_suffix = f"-{pre_split[0]}" if pre_split else ""
+    tokens = core.split(".")
+    if not tokens or not tokens[0].isdigit():
+        return None
+
+    major = int(tokens[0])
+    minor_tok = tokens[1] if len(tokens) > 1 else "x"
+    patch_tok = tokens[2] if len(tokens) > 2 else "x"
+
+    minor_is_x = minor_tok.lower() in ("x", "*")
+    patch_is_x = patch_tok.lower() in ("x", "*")
+    if not minor_is_x and not minor_tok.isdigit():
+        return None
+    if not patch_is_x and not patch_tok.isdigit():
+        return None
+
+    minor = 0 if minor_is_x else int(minor_tok)
+    patch = 0 if patch_is_x else int(patch_tok)
+    lower = f">={major}.{minor}.{patch}{pre_suffix if (not minor_is_x and not patch_is_x) else ''}"
+
+    if major > 0:
+        upper = f"<{major + 1}.0.0-0"
+    elif minor_is_x:
+        upper = "<1.0.0-0"
+    elif minor > 0 or patch_is_x:
+        upper = f"<0.{minor + 1}.0-0"
+    else:
+        upper = f"<0.0.{patch + 1}-0"
+
+    return (lower, upper)
+
+
+def expand_tilde_range(raw_version: str) -> tuple[str, str] | None:
+    """Expand a tilde version like '1.2.3', '1.2', or '1' into (>=lower, <upper) bounds."""
+    clean = raw_version.strip().lstrip("~v=").split("+", 1)[0]
+    core, *pre_split = clean.split("-", 1)
+    pre_suffix = f"-{pre_split[0]}" if pre_split else ""
+    tokens = core.split(".")
+    if not tokens or not tokens[0].isdigit():
+        return None
+
+    major = int(tokens[0])
+    minor_tok = tokens[1] if len(tokens) > 1 else "x"
+    patch_tok = tokens[2] if len(tokens) > 2 else "x"
+
+    minor_is_x = minor_tok.lower() in ("x", "*")
+    patch_is_x = patch_tok.lower() in ("x", "*")
+    if not minor_is_x and not minor_tok.isdigit():
+        return None
+    if not patch_is_x and not patch_tok.isdigit():
+        return None
+
+    minor = 0 if minor_is_x else int(minor_tok)
+    patch = 0 if patch_is_x else int(patch_tok)
+    lower = f">={major}.{minor}.{patch}{pre_suffix if (not minor_is_x and not patch_is_x) else ''}"
+
+    if minor_is_x:
+        upper = f"<{major + 1}.0.0-0"
+    else:
+        upper = f"<{major}.{minor + 1}.0-0"
+
+    return (lower, upper)

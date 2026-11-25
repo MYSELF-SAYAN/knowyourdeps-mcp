@@ -8,6 +8,7 @@ from knowyourdeps.cache import cache
 from knowyourdeps.config import settings
 from knowyourdeps.endpoints import (
     OSV_QUERY_ENDPOINT,
+    OSV_QUERYBATCH_ENDPOINT,
     github_advisory_web_url,
     nvd_cve_detail_web_url,
     osv_vuln_url,
@@ -216,3 +217,94 @@ async def query_single_cve(client: httpx.AsyncClient, cve_id: str) -> Vulnerabil
         return record
     except Exception:
         return None
+
+
+async def batch_check_versions_for_cves(
+    client: httpx.AsyncClient,
+    package_name: str,
+    versions: list[str],
+    ecosystem: Ecosystem,
+    batch_size: int = 500,
+) -> dict[str, list[str]]:
+    """Batch-check multiple versions of a package against OSV for known vulnerabilities.
+
+    Returns {version: [advisory_id, ...]} containing only affected versions (empty dict if all safe).
+    """
+    unique_versions = list(dict.fromkeys(v for v in versions if v and v != "latest"))
+    if not unique_versions:
+        return {}
+
+    osv_sys = "npm" if ecosystem == "npm" else "PyPI"
+    affected_map: dict[str, list[str]] = {}
+    uncached: list[str] = []
+
+    for ver in unique_versions:
+        cached = cache.get(f"osv:ver_cves:{ecosystem}:{package_name}:{ver}")
+        if cached is not None:
+            if cached:
+                affected_map[ver] = cached
+        else:
+            uncached.append(ver)
+
+    if not uncached:
+        return affected_map
+
+    batch_succeeded = True
+    for i in range(0, len(uncached), batch_size):
+        chunk = uncached[i : i + batch_size]
+        queries = [{"package": {"name": package_name, "ecosystem": osv_sys}, "version": ver} for ver in chunk]
+        try:
+            res = await client.post(
+                OSV_QUERYBATCH_ENDPOINT,
+                json={"queries": queries},
+                headers={"User-Agent": settings.user_agent},
+                timeout=15.0,
+            )
+            if res.status_code != 200:
+                batch_succeeded = False
+                break
+            results = res.json().get("results", [])
+            if len(results) != len(chunk):
+                batch_succeeded = False
+                break
+            for ver, entry in zip(chunk, results):
+                vuln_ids = [str(v["id"]) for v in entry.get("vulns", []) if isinstance(v, dict) and v.get("id")]
+                cache.set(
+                    f"osv:ver_cves:{ecosystem}:{package_name}:{ver}", vuln_ids, ttl_seconds=settings.cache_ttl_seconds
+                )
+                if vuln_ids:
+                    affected_map[ver] = vuln_ids
+        except Exception:
+            batch_succeeded = False
+            break
+
+    if not batch_succeeded:
+        # Fallback: single all-versions OSV /query + local affected range evaluation
+        try:
+            res_all = await client.post(
+                OSV_QUERY_ENDPOINT,
+                json={"package": {"name": package_name, "ecosystem": osv_sys}},
+                headers={"User-Agent": settings.user_agent},
+                timeout=12.0,
+            )
+            if res_all.status_code == 200:
+                raw_vulns = res_all.json().get("vulns", [])
+                for ver in uncached:
+                    if cache.get(f"osv:ver_cves:{ecosystem}:{package_name}:{ver}") is not None:
+                        continue
+                    hits: list[str] = []
+                    for v in raw_vulns:
+                        vid = v.get("id")
+                        if vid and is_version_in_affected_range(ver, v.get("affected", [])):
+                            hits.append(str(vid))
+                    cache.set(
+                        f"osv:ver_cves:{ecosystem}:{package_name}:{ver}",
+                        hits,
+                        ttl_seconds=settings.cache_ttl_seconds,
+                    )
+                    if hits:
+                        affected_map[ver] = hits
+        except Exception:
+            pass
+
+    return affected_map
