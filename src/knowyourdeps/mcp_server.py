@@ -38,6 +38,7 @@ from knowyourdeps.models import (
     ScanResult,
     SimulationResult,
     SuggestAlternativesInput,
+    SuggestedChangesMdInput,
     UpgradePlan,
 )
 from knowyourdeps.parsers import (
@@ -48,7 +49,11 @@ from knowyourdeps.parsers import (
     parse_package_lock,
     parse_requirements,
 )
-from knowyourdeps.reporters import generate_csv_report, generate_markdown_report
+from knowyourdeps.reporters import (
+    generate_csv_report,
+    generate_markdown_report,
+    generate_suggested_changes_report,
+)
 from knowyourdeps.resolver import find_best_safe_version
 from knowyourdeps.simulator import simulate_upgrade
 
@@ -61,7 +66,7 @@ mcp = MCPServer(
    NOTE: When connected to a remote cloud MCP endpoint, read files locally and pass text or JSON via 'content' (the remote server cannot read local disk 'file_path' values).
 2. Scan packages and exact versions against OSV.dev, deps.dev, NVD, and GitHub Advisories.
 3. Resolve safest CVE-free compatible upgrades (resolve_safe_upgrade), preview breakage chains (simulate_upgrade_impact), and generate ordered non-breaking multi-package upgrade plans (get_upgrade_plan).
-4. Generate detailed Markdown reports and 21-column UTF-8 BOM CSV reports for compliance review.
+4. Generate unified hyperlinked Markdown vulnerability reports (generate_vulnerability_report_md), developer action plans (generate_suggested_changes_md), and 23-column UTF-8 BOM CSV datasets (generate_vulnerability_report_csv).
 """,
 )
 
@@ -237,25 +242,34 @@ def generate_vulnerability_report_md(
     output_path: str = "output/vulnerability-report.md",
     project_name: str = "Project",
     include_alternatives: bool = True,
-    include_clean_packages: bool = True,
+    include_clean_packages: bool = False,
+    upgrade_plan: UpgradePlan | None = None,
+    simulations: dict[str, SimulationResult] | None = None,
+    alternatives: dict[str, list[AlternativePackage]] | None = None,
 ) -> ReportOutput:
-    """Generate a comprehensive Markdown compliance audit report from vulnerability scan results.
+    """Generate a hyperlinked Markdown vulnerability audit report with unified per-package remediation.
 
-    Includes executive summary, clean packages table, vulnerable packages with CVE details,
-    remediation commands, and modern alternatives. Returns full Markdown in 'content' (write
-    that locally when using a remote MCP server).
+    Groups CVEs per package with ONE single simulated CVE-free target version instead of conflicting
+    per-CVE install commands, hyperlinks every CVE/GHSA/OSV/package URL, and omits clean packages by
+    default unless requested (`include_clean_packages=True`).
 
     Args:
         scan_result: The complete ScanResult object returned by scan_vulnerabilities.
         output_path: Target path for markdown report (default: 'output/vulnerability-report.md').
         project_name: Title of the project to display in the header.
-        include_alternatives: Whether to suggest replacement packages.
-        include_clean_packages: Whether to include clean packages with 0 CVEs (set false for CVE-only report).
+        include_alternatives: Whether to include verified replacement packages when blocked or breaking.
+        include_clean_packages: Whether to include clean packages table (default False; ask user first).
+        upgrade_plan: Optional UpgradePlan from get_upgrade_plan for unified simulation-backed fixes.
+        simulations: Optional per-package SimulationResult dictionary.
+        alternatives: Optional per-package AlternativePackage list dictionary.
     """
     return _run_tool_sync(
         lambda: generate_markdown_report(
             ReportMdInput(
                 scan_result=scan_result,
+                upgrade_plan=upgrade_plan,
+                simulations=simulations,
+                alternatives=alternatives,
                 output_path=output_path,
                 project_name=project_name,
                 include_alternatives=include_alternatives,
@@ -273,23 +287,69 @@ def generate_vulnerability_report_csv(
     scan_result: ScanResult,
     output_path: str = "output/vulnerability-report.csv",
     include_clean_packages: bool = True,
+    upgrade_plan: UpgradePlan | None = None,
 ) -> ReportOutput:
-    """Generate a 21-column Excel-compatible CSV audit report from vulnerability scan results.
+    """Generate a 23-column Excel-compatible CSV audit report from vulnerability scan results.
 
-    Contains one row per vulnerability, plus clean rows with status=CLEAN for verified zero-CVE packages.
-    Returns full UTF-8 BOM CSV in 'content' (write that locally when using a remote MCP server).
+    Contains one row per vulnerability plus clean rows (status=CLEAN) and unified target version columns
+    (`recommended_safe_version`, `upgrade_safety_status`). Returns full UTF-8 BOM CSV in 'content'.
 
     Args:
         scan_result: The complete ScanResult object returned by scan_vulnerabilities.
         output_path: Target path for CSV report (default: 'output/vulnerability-report.csv').
-        include_clean_packages: Whether to include clean packages with 0 CVEs (set false for CVE-only export).
+        include_clean_packages: Whether to include clean packages with 0 CVEs (default True for Excel).
+        upgrade_plan: Optional UpgradePlan from get_upgrade_plan to populate unified target version columns.
     """
     return _run_tool_sync(
         lambda: generate_csv_report(
             ReportCsvInput(
                 scan_result=scan_result,
+                upgrade_plan=upgrade_plan,
                 output_path=output_path,
                 include_clean_packages=include_clean_packages,
+            )
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool 13: generate_suggested_changes_md
+# ---------------------------------------------------------------------------
+@mcp.tool()
+def generate_suggested_changes_md(
+    scan_result: ScanResult,
+    upgrade_plan: UpgradePlan | None = None,
+    simulations: dict[str, SimulationResult] | None = None,
+    alternatives: dict[str, list[AlternativePackage]] | None = None,
+    output_path: str = "output/suggested-changes.md",
+    project_name: str = "Project",
+    manifest_files: list[str] | None = None,
+) -> ReportOutput:
+    """Generate a plain-English developer remediation & simulation action plan (`output/suggested-changes.md`).
+
+    Combines scan findings and co-solver simulation results across npm and PyPI into step-by-step
+    ordered upgrade commands, blast-radius proofs, pinned drop-in alternatives, rollback commands,
+    and a phased future hardening roadmap.
+
+    Args:
+        scan_result: ScanResult returned by scan_vulnerabilities.
+        upgrade_plan: UpgradePlan returned by get_upgrade_plan (strongly recommended).
+        simulations: Optional per-package SimulationResult dictionary.
+        alternatives: Optional per-package AlternativePackage list dictionary.
+        output_path: Target path for the action plan (default: 'output/suggested-changes.md').
+        project_name: Project title for report header.
+        manifest_files: List of scanned manifest/lockfile filenames for traceability.
+    """
+    return _run_tool_sync(
+        lambda: generate_suggested_changes_report(
+            SuggestedChangesMdInput(
+                scan_result=scan_result,
+                upgrade_plan=upgrade_plan,
+                simulations=simulations,
+                alternatives=alternatives,
+                output_path=output_path,
+                project_name=project_name,
+                manifest_files=list(manifest_files or []),
             )
         )
     )

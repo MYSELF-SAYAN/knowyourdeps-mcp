@@ -25,36 +25,50 @@ from knowyourdeps.providers.github import (
 from knowyourdeps.providers.npm import get_npm_metadata
 from knowyourdeps.providers.nvd import enrich_cve_with_nvd
 from knowyourdeps.providers.osv import query_osv_vulnerabilities
-from knowyourdeps.providers.pypi import get_pypi_metadata
+from knowyourdeps.providers.pypi import get_pypi_metadata, get_pypi_version_metadata
 
 logger = logging.getLogger(__name__)
+
+
+def _extract_version_from_spec(spec_text: str) -> str:
+    """Extract a concrete version floor from a specifier expression, defaulting to 'latest'."""
+    match = re.search(r"(\d+(?:\.\d+)+[0-9A-Za-z.-]*)", spec_text or "")
+    return match.group(1) if match else "latest"
 
 
 async def resolve_transitive_dependencies(
     client: httpx.AsyncClient,
     packages: list[PackageTarget],
 ) -> list[PackageTarget]:
-    """Discover direct supply chain dependencies of target packages (e.g. requires_dist for Python, dependencies for npm)."""
+    """Discover direct supply chain dependencies of target packages (requires_dist for Python, dependencies for npm)."""
     additional: list[PackageTarget] = []
-    seen = {p.name.lower() for p in packages}
+    seen = {(p.ecosystem, p.name.lower()) for p in packages}
 
     for pkg in packages:
         try:
             if pkg.ecosystem == "pypi":
-                meta = await get_pypi_metadata(client, pkg.name)
+                meta = None
+                if pkg.version and pkg.version != "latest":
+                    meta = await get_pypi_version_metadata(client, pkg.name, pkg.version)
+                if meta is None:
+                    meta = await get_pypi_metadata(client, pkg.name)
                 if meta:
                     requires = meta.get("info", {}).get("requires_dist") or []
                     for req_str in requires:
                         try:
                             clean_req = Requirement(req_str)
+                            # Skip optional extra-only dependencies (e.g. "; extra == 'dev'")
+                            if clean_req.marker and "extra" in str(clean_req.marker):
+                                continue
                             dep_name = clean_req.name
-                            if dep_name.lower() not in seen:
-                                seen.add(dep_name.lower())
-                                clean_spec = re.sub(r"^[><=~^\s]+", "", str(clean_req.specifier)).split(",")[0]
+                            key = ("pypi", dep_name.lower())
+                            if key not in seen:
+                                seen.add(key)
+                                resolved_ver = _extract_version_from_spec(str(clean_req.specifier))
                                 additional.append(
                                     PackageTarget(
                                         name=dep_name,
-                                        version=clean_spec if clean_spec else "latest",
+                                        version=resolved_ver,
                                         ecosystem="pypi",
                                         group="transitive-dependency",
                                     )
@@ -65,17 +79,24 @@ async def resolve_transitive_dependencies(
             elif pkg.ecosystem == "npm":
                 meta = await get_npm_metadata(client, pkg.name)
                 if meta:
+                    versions_map = meta.get("versions", {})
                     latest_ver = meta.get("dist-tags", {}).get("latest")
-                    ver_data = meta.get("versions", {}).get(latest_ver or pkg.version, {})
+                    target_key = (
+                        pkg.version
+                        if (pkg.version and pkg.version != "latest" and pkg.version in versions_map)
+                        else latest_ver
+                    )
+                    ver_data = versions_map.get(target_key, {}) if target_key else {}
                     deps = ver_data.get("dependencies", {})
                     for dep_name, dep_constraint in deps.items():
-                        if dep_name.lower() not in seen:
-                            seen.add(dep_name.lower())
-                            clean_v = re.sub(r"^[><=~^\s]+", "", str(dep_constraint)).split(" ")[0]
+                        key = ("npm", dep_name.lower())
+                        if key not in seen:
+                            seen.add(key)
+                            resolved_ver = _extract_version_from_spec(str(dep_constraint))
                             additional.append(
                                 PackageTarget(
                                     name=dep_name,
-                                    version=clean_v if clean_v else "latest",
+                                    version=resolved_ver,
                                     ecosystem="npm",
                                     group="transitive-dependency",
                                 )

@@ -275,6 +275,10 @@ class UpgradeStep(BaseModel):
     risk: Literal["none", "low", "medium", "high"] = "low"
     cves_fixed: list[str] = Field(default_factory=list)
     breaking_changes: bool = False
+    consumers_checked: list[str] = Field(default_factory=list)
+    cves_remaining_count: int = 0
+    simulation: SimulationResult | None = None
+    alternatives: list[AlternativePackage] = Field(default_factory=list)
 
 
 class UnresolvablePackage(BaseModel):
@@ -328,16 +332,52 @@ class UpgradePlanInput(BaseModel):
 # ---------------------------------------------------------------------------
 class ReportMdInput(BaseModel):
     scan_result: ScanResult
+    upgrade_plan: UpgradePlan | None = Field(
+        None,
+        description="Optional simulated UpgradePlan from get_upgrade_plan for unified per-package remediation",
+    )
+    simulations: dict[str, SimulationResult] | None = Field(
+        None,
+        description="Optional per-package SimulationResult map keyed by package name or eco:name",
+    )
+    alternatives: dict[str, list[AlternativePackage]] | None = Field(
+        None,
+        description="Optional per-package AlternativePackage suggestions map",
+    )
     output_path: str | None = Field(None, description="Optional path to write the markdown report")
     project_name: str = Field("Project", description="Project title for header")
-    include_alternatives: bool = Field(True, description="Whether to fetch and attach alternative suggestions")
+    include_alternatives: bool = Field(True, description="Whether to attach alternative suggestions")
     include_clean_packages: bool = Field(
-        True, description="Whether to include clean packages (0 CVEs) in the detailed report"
+        False,
+        description="Whether to list clean packages (0 CVEs) in Markdown (default False; ask user before enabling)",
     )
+
+
+class SuggestedChangesMdInput(BaseModel):
+    scan_result: ScanResult
+    upgrade_plan: UpgradePlan | None = Field(
+        None,
+        description="Simulated multi-package UpgradePlan returned by get_upgrade_plan",
+    )
+    simulations: dict[str, SimulationResult] | None = Field(
+        None,
+        description="Optional per-package SimulationResult map keyed by package name or eco:name",
+    )
+    alternatives: dict[str, list[AlternativePackage]] | None = Field(
+        None,
+        description="Optional per-package AlternativePackage list map",
+    )
+    output_path: str | None = Field(None, description="Optional path to write output/suggested-changes.md")
+    project_name: str = Field("Project", description="Project title for header")
+    manifest_files: list[str] = Field(default_factory=list, description="Manifest/lockfile paths audited")
 
 
 class ReportCsvInput(BaseModel):
     scan_result: ScanResult
+    upgrade_plan: UpgradePlan | None = Field(
+        None,
+        description="Optional UpgradePlan to enrich CSV rows with recommended unified safe version and status",
+    )
     output_path: str | None = Field(None, description="Optional path to write the CSV report")
     include_clean_packages: bool = Field(
         True, description="Whether to include clean packages (0 CVEs) in the CSV dataset"

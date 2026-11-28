@@ -415,3 +415,78 @@ async def test_alternatives_and_fix_guidance_verify_compatibility():
             assert guidance.fixed_version == "4.21.1"
             assert guidance.breaking_changes is True
             assert any("body-parser" in n for n in guidance.compatibility_notes)
+
+
+@pytest.mark.asyncio
+async def test_co_solver_pypi_multi_cve_attaches_simulation_and_consumers():
+    with respx.mock() as mock:
+        mock.get("https://pypi.org/pypi/urllib3/json").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "releases": {
+                        "1.26.4": [{"yanked": False}],
+                        "1.26.17": [{"yanked": False}],
+                        "1.26.19": [{"yanked": False}],
+                    }
+                },
+            )
+        )
+        mock.get("https://pypi.org/pypi/urllib3/1.26.19/json").mock(
+            return_value=httpx.Response(200, json={"info": {"requires_dist": []}})
+        )
+        mock.post("https://api.osv.dev/v1/querybatch").mock(
+            side_effect=lambda req: httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"vulns": [{"id": "CVE-2023-45803"}, {"id": "CVE-2024-37891"}]}
+                        if q["version"] == "1.26.4"
+                        else ({"vulns": [{"id": "CVE-2024-37891"}]} if q["version"] == "1.26.17" else {"vulns": []})
+                        for q in json.loads(req.content)["queries"]
+                    ]
+                },
+            )
+        )
+
+        g = DependencyGraph()
+        g.add_node("urllib3", "1.26.4", "pypi")
+        g.add_node("requests", "2.31.0", "pypi")
+        g.add_edge(ROOT_NODE, "urllib3", "<2.0", "dependencies", "pypi")
+        g.add_edge("requests", "urllib3", "<1.27,>=1.21.1", "dependencies", "pypi")
+
+        scan = ScanResult(
+            scan_timestamp="2026-11-28T00:00:00Z",
+            total_packages_scanned=2,
+            total_vulnerabilities=2,
+            critical_count=0,
+            high_count=1,
+            medium_count=1,
+            low_count=0,
+            packages=[
+                PackageScanResult(
+                    name="urllib3",
+                    version="1.26.4",
+                    ecosystem="pypi",
+                    status="vulnerable",
+                    vulnerabilities=[
+                        _make_vuln("CVE-2023-45803", severity="MEDIUM"),
+                        _make_vuln("CVE-2024-37891", severity="HIGH"),
+                    ],
+                )
+            ],
+            vulnerable_packages=["urllib3"],
+        )
+
+        async with httpx.AsyncClient() as client:
+            plan = await generate_upgrade_plan(client, scan, g, strategy="conservative")
+            assert plan.total_steps == 1
+            step = plan.steps[0]
+            assert step.package == "urllib3"
+            assert step.ecosystem == "pypi"
+            assert step.to_version == "1.26.19"
+            assert set(step.cves_fixed) == {"CVE-2023-45803", "CVE-2024-37891"}
+            assert step.simulation is not None
+            assert step.simulation.is_safe is True
+            assert any("requests@2.31.0" in c for c in step.consumers_checked)
+            assert plan.combined_upgrade_command == "pip install --upgrade urllib3==1.26.19"

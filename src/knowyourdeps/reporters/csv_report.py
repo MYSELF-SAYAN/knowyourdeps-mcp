@@ -5,6 +5,7 @@ import io
 from pathlib import Path
 
 from knowyourdeps.models import ReportCsvInput, ReportOutput, ScanResult
+from knowyourdeps.reporters.common import resolve_package_remediation
 
 CSV_HEADERS: list[str] = [
     "package_name",
@@ -28,6 +29,8 @@ CSV_HEADERS: list[str] = [
     "nvd_url",
     "github_url",
     "osv_url",
+    "recommended_safe_version",
+    "upgrade_safety_status",
 ]
 
 
@@ -39,16 +42,14 @@ def sanitize_text(text: str | None) -> str:
 
 
 def generate_csv_report(report_input: ReportCsvInput) -> ReportOutput:
-    """Generate a 21-column CSV report with UTF-8 BOM encoding for Microsoft Excel."""
+    """Generate a detailed 23-column CSV report with UTF-8 BOM encoding for Microsoft Excel."""
     scan: ScanResult = report_input.scan_result
     output = io.StringIO()
     writer = csv.writer(output, quoting=csv.QUOTE_MINIMAL)
 
-    # Write 21 column headers
     writer.writerow(CSV_HEADERS)
 
     for pkg in scan.packages:
-        # If package is clean (0 CVEs), write 1 verification row with status=CLEAN (if requested)
         if not pkg.vulnerabilities:
             if not report_input.include_clean_packages:
                 continue
@@ -59,26 +60,36 @@ def generate_csv_report(report_input: ReportCsvInput) -> ReportOutput:
                     pkg.ecosystem,
                     pkg.group,
                     "CLEAN",
-                    "",  # vulnerability_id
-                    "",  # cve_id
-                    "",  # ghsa_id
-                    "",  # severity
-                    "",  # cvss_score
-                    "",  # cvss_vector
-                    "",  # cwe
-                    "No known vulnerabilities affecting this release",  # title
-                    "",  # affected_range
-                    "false",  # installed_version_affected
-                    "",  # fixed_version
-                    "",  # published_date
-                    "Audited against OSV.dev and Google deps.dev v3. Zero active advisories found.",  # summary
-                    "",  # nvd_url
-                    "",  # github_url
-                    "",  # osv_url
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "No known vulnerabilities affecting this release",
+                    "",
+                    "false",
+                    "",
+                    "",
+                    "Audited against OSV.dev and Google deps.dev v3. Zero active advisories found.",
+                    "",
+                    "",
+                    "",
+                    pkg.version,
+                    "CLEAN",
                 ]
             )
         else:
-            # 1 distinct row per vulnerability
+            rem = resolve_package_remediation(pkg, upgrade_plan=report_input.upgrade_plan)
+            rec_ver = rem.target_version or ("Blocked" if rem.kind == "unresolvable" else "")
+            safety_status = {
+                "simulated_upgrade": "BREAKING_MAJOR_CHECK" if rem.breaking_changes else "SAFE_SIMULATED_UPGRADE",
+                "highest_patched": "HIGHEST_PATCHED_UNSIMULATED",
+                "unresolvable": "BLOCKED_USE_ALTERNATIVE",
+                "manual": "NO_UPSTREAM_PATCH",
+            }[rem.kind]
+
             for adv in pkg.vulnerabilities:
                 writer.writerow(
                     [
@@ -103,15 +114,14 @@ def generate_csv_report(report_input: ReportCsvInput) -> ReportOutput:
                         adv.source_urls.nvd or "",
                         adv.source_urls.github or "",
                         adv.source_urls.osv or "",
+                        rec_ver,
+                        safety_status,
                     ]
                 )
 
     csv_text = output.getvalue()
-    # Prepend UTF-8 BOM for Excel
     encoded_csv = "\ufeff" + csv_text
-    bytes_written: int | None = None
 
-    # Default output path inside 'output' folder if not specified
     target_output = report_input.output_path or "output/vulnerability-report.csv"
     out_p = Path(target_output)
     out_p.parent.mkdir(parents=True, exist_ok=True)

@@ -1,6 +1,6 @@
 """Multi-package non-breaking upgrade planner using topological order and cascade co-solving."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 import httpx
@@ -13,13 +13,16 @@ from knowyourdeps.constraints import (
     sort_versions,
 )
 from knowyourdeps.graph import (
+    ROOT_NODE,
     DependencyGraph,
     canonical_pkg_key,
     fetch_version_dependencies,
 )
 from knowyourdeps.models import (
+    AlternativePackage,
     Ecosystem,
     ScanResult,
+    SimulationResult,
     UnresolvablePackage,
     UpgradePlan,
     UpgradeStep,
@@ -44,6 +47,9 @@ class _PlannedMutation:
     cves_fixed: list[str]
     risk: Literal["none", "low", "medium", "high"]
     breaking_changes: bool = False
+    consumers_checked: list[str] = field(default_factory=list)
+    simulation: SimulationResult | None = None
+    alternatives: list[AlternativePackage] = field(default_factory=list)
 
 
 def _upgrade_cmd(name: str, ver: str, ecosystem: Ecosystem) -> str:
@@ -331,6 +337,15 @@ async def _resolve_node_with_cascades(
         working.nodes = sim_snapshot.nodes
         working.root_edges = sim_snapshot.root_edges
 
+        consumers_checked: list[str] = []
+        for edge in working.consumers_of(node.name, node.ecosystem, include_root=True):
+            if edge.consumer == ROOT_NODE:
+                consumers_checked.append(f"project manifest ({edge.constraint})")
+            else:
+                cons_node = working.get_node(edge.consumer, node.ecosystem)
+                ver_label = f"@{cons_node.installed_version}" if cons_node else ""
+                consumers_checked.append(f"{edge.consumer}{ver_label} ({edge.constraint})")
+
         for c_key, c_orig, c_to, c_cves, c_reason in snapshot_mutations:
             if compare_ecosystem_versions(c_to, c_orig, node.ecosystem) != 0:
                 bump_risk = classify_bump_risk(c_orig, c_to, node.ecosystem)
@@ -345,6 +360,7 @@ async def _resolve_node_with_cascades(
                     cves_fixed=c_cves,
                     risk="medium" if major_cross or paired_consumer_upgrades else bump_risk,  # type: ignore[arg-type]
                     breaking_changes=major_cross,
+                    consumers_checked=consumers_checked,
                 )
 
         if compare_ecosystem_versions(target_ver, orig_ver, node.ecosystem) != 0:
@@ -366,6 +382,8 @@ async def _resolve_node_with_cascades(
                 cves_fixed=list(cves_on_pkg),
                 risk=step_risk,  # type: ignore[arg-type]
                 breaking_changes=major_cross,
+                consumers_checked=consumers_checked,
+                simulation=sim,
             )
 
         return True, ""
@@ -485,6 +503,14 @@ async def generate_upgrade_plan(
         all_fixed_cves.update(mut.cves_fixed)
         if _RISK_ORDER[mut.risk] > _RISK_ORDER[max_risk]:
             max_risk = mut.risk
+        step_alts: list[AlternativePackage] = list(mut.alternatives)
+        if mut.breaking_changes and not step_alts:
+            try:
+                step_alts = await search_alternatives_v2(
+                    client, mut.name, mut.ecosystem, graph=working, limit=3
+                )
+            except Exception:
+                step_alts = []
         steps.append(
             UpgradeStep(
                 order=idx,
@@ -498,6 +524,10 @@ async def generate_upgrade_plan(
                 risk=mut.risk,
                 cves_fixed=mut.cves_fixed,
                 breaking_changes=mut.breaking_changes,
+                consumers_checked=mut.consumers_checked,
+                cves_remaining_count=0,
+                simulation=mut.simulation,
+                alternatives=step_alts,
             )
         )
 

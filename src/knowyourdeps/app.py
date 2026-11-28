@@ -32,6 +32,7 @@ from knowyourdeps.models import (
     SimulateUpgradeInput,
     SimulationResult,
     SuggestAlternativesInput,
+    SuggestedChangesMdInput,
     UpgradePlan,
     UpgradePlanInput,
 )
@@ -41,7 +42,11 @@ from knowyourdeps.parsers import (
     parse_package_lock,
     parse_requirements,
 )
-from knowyourdeps.reporters import generate_csv_report, generate_markdown_report
+from knowyourdeps.reporters import (
+    generate_csv_report,
+    generate_markdown_report,
+    generate_suggested_changes_report,
+)
 from knowyourdeps.resolver import find_best_safe_version
 from knowyourdeps.simulator import simulate_upgrade
 
@@ -157,8 +162,17 @@ async def api_report_csv(
     payload: ReportCsvInput,
     _auth: Annotated[str | None, Depends(verify_api_key)] = None,
 ):
-    """Generate 21-column Excel-compatible CSV dataset."""
+    """Generate 23-column Excel-compatible CSV dataset."""
     return generate_csv_report(payload)
+
+
+@app.post("/api/report/suggested-changes", response_model=ReportOutput, tags=["Reporting"])
+async def api_report_suggested_changes(
+    payload: SuggestedChangesMdInput,
+    _auth: Annotated[str | None, Depends(verify_api_key)] = None,
+):
+    """Generate plain-English developer remediation and simulation action plan."""
+    return generate_suggested_changes_report(payload)
 
 
 @app.post(

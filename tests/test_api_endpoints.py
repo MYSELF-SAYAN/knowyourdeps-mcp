@@ -109,11 +109,16 @@ def test_api_alternatives():
     assert data[0]["name"] in ["es-toolkit", "radash"]
 
 
-async def test_mcp_lists_all_12_tools_and_runs_new_remediation_tools():
+async def test_mcp_lists_all_13_tools_and_runs_new_remediation_tools():
     tools = await mcp.list_tools()
     names = {t.name for t in tools}
-    assert {"resolve_safe_upgrade", "simulate_upgrade_impact", "get_upgrade_plan"}.issubset(names)
-    assert len(names) == 12
+    assert {
+        "resolve_safe_upgrade",
+        "simulate_upgrade_impact",
+        "get_upgrade_plan",
+        "generate_suggested_changes_md",
+    }.issubset(names)
+    assert len(names) == 13
 
     import json
 
@@ -266,3 +271,40 @@ async def test_mcp_lists_all_12_tools_and_runs_new_remediation_tools():
         )
         assert api_sim.status_code == 200
         assert api_sim.json()["is_safe"] is False
+
+        api_plan_md = client.post(
+            "/api/report/suggested-changes",
+            json={
+                "scan_result": {
+                    "scan_timestamp": "2026-11-28T00:00:00Z",
+                    "total_packages_scanned": 2,
+                    "total_vulnerabilities": 2,
+                    "critical_count": 0,
+                    "high_count": 2,
+                    "medium_count": 0,
+                    "low_count": 0,
+                    "packages": [
+                        {
+                            "name": "express",
+                            "version": "4.17.1",
+                            "ecosystem": "npm",
+                            "status": "vulnerable",
+                            "vulnerabilities": [
+                                {
+                                    "id": "CVE-2024-29041",
+                                    "cve_id": "CVE-2024-29041",
+                                    "severity": "HIGH",
+                                    "title": "XSS",
+                                    "affects_installed_version": True,
+                                }
+                            ],
+                        }
+                    ],
+                },
+                "upgrade_plan": res_plan.structured_content,
+                "project_name": "EndpointTest",
+            },
+        )
+        assert api_plan_md.status_code == 200
+        assert "npm install body-parser@1.20.3 express@4.21.1" in api_plan_md.json()["content"]
+        assert "[`CVE-2024-29041`](https://nvd.nist.gov/vuln/detail/CVE-2024-29041)" in api_plan_md.json()["content"]

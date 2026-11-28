@@ -71,3 +71,39 @@ async def test_execute_scan_with_osv_mock():
             assert lodash_res.status == "vulnerable"
             assert lodash_res.vulnerabilities[0].cve_id == "CVE-2020-8203"
             assert lodash_res.vulnerabilities[0].severity == "HIGH"
+
+
+@pytest.mark.asyncio
+async def test_pypi_transitive_resolution_uses_pinned_version_and_skips_extras():
+    from knowyourdeps.cache import cache
+    from knowyourdeps.scanner import resolve_transitive_dependencies
+
+    cache.clear()
+    with respx.mock() as mock:
+        mock.get("https://pypi.org/pypi/flask/2.2.2/json").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "info": {
+                        "name": "Flask",
+                        "version": "2.2.2",
+                        "requires_dist": [
+                            "Werkzeug>=2.2.2",
+                            "asgiref>=3.2; extra == 'async'",
+                        ],
+                    }
+                },
+            )
+        )
+
+        async with httpx.AsyncClient() as client:
+            trans = await resolve_transitive_dependencies(
+                client,
+                [PackageTarget(name="flask", version="2.2.2", ecosystem="pypi")],
+            )
+            names = [p.name for p in trans]
+            assert "Werkzeug" in names
+            assert "asgiref" not in names
+            werk = next(p for p in trans if p.name == "Werkzeug")
+            assert werk.version == "2.2.2"
+            assert werk.ecosystem == "pypi"
