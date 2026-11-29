@@ -122,8 +122,9 @@ async def test_mcp_lists_all_18_tools_and_runs_new_remediation_tools():
         "generate_vulnerability_mermaid",
         "generate_remediation_mermaid",
         "preview_package_install",
+        "generate_full_dependency_mermaid",
     }.issubset(names)
-    assert len(names) == 18
+    assert len(names) == 19
 
     import json
 
@@ -435,3 +436,29 @@ async def test_mcp_lists_all_18_tools_and_runs_new_remediation_tools():
         )
         assert not mcp_preview.is_error
         assert mcp_preview.structured_content["resolved_version"] == "4.21.1"
+
+        # Test Tool 19: generate_full_dependency_mermaid via FastAPI + FastMCP
+        api_full_mmd = client.post(
+            "/api/visualize/dependency-graph",
+            json={
+                "lockfile_content": lock_payload,
+                "project_name": "API Graph",
+                "direction": "LR",
+                "group_by": "ecosystem",
+            },
+        )
+        assert api_full_mmd.status_code == 200
+        assert api_full_mmd.json()["diagram_type"] == "full_dependency_graph"
+        assert "flowchart LR" in api_full_mmd.json()["raw_mermaid"]
+        assert api_full_mmd.json()["mermaid_live_url"].startswith("https://mermaid.live/edit#pako:")
+
+        mcp_full_mmd = await mcp.call_tool(
+            "generate_full_dependency_mermaid",
+            {
+                "lockfile_content": lock_payload,
+                "project_name": "MCP Graph",
+            },
+        )
+        assert not mcp_full_mmd.is_error
+        assert mcp_full_mmd.structured_content["diagram_type"] == "full_dependency_graph"
+        assert mcp_full_mmd.structured_content["direct_nodes_count"] >= 1

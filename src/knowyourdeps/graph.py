@@ -58,6 +58,8 @@ class DependencyGraph:
     def __init__(self) -> None:
         self.nodes: dict[str, DepNode] = {}
         self.root_edges: list[DepEdge] = []
+        # Optional telemetry for private nested node_modules copies (parent_name, child_name, version, constraint)
+        self.nested_copies: list[tuple[str, str, str, str]] = []
 
     def add_node(
         self,
@@ -542,13 +544,28 @@ def _ingest_package_lock_edges(graph: DependencyGraph, lock_data: dict[str, Any]
             is_dev = bool(info.get("dev", False) or info.get("devOptional", False))
             key = canonical_pkg_key(pkg_name, "npm")
 
-            # Do not overwrite hoisted node versions or inject private nested constraints onto hoisted siblings
+            # Do not overwrite hoisted node versions or inject private nested constraints onto hoisted siblings;
+            # record private nested copy telemetry separately for full visual graphs.
             if depth > 1 and key in graph.nodes:
+                parent_path = path_key.rsplit("/node_modules/", 1)[0]
+                parent_info = packages_map.get(parent_path, {}) if isinstance(parent_path, str) else {}
+                parent_raw = parent_info.get("name") if isinstance(parent_info, dict) else None
+                parent_name = (
+                    parent_raw
+                    if isinstance(parent_raw, str) and parent_raw.strip()
+                    else parent_path.split("node_modules/")[-1]
+                )
+                graph.nested_copies.append((parent_name, pkg_name, version, version))
                 continue
 
             node = graph.add_node(pkg_name, version, "npm", group="devDependencies" if is_dev else "dependencies")
             for dep_name, constraint, dep_type in _extract_npm_edges_from_info(info):
                 if _has_nested_npm_copy(packages_map, path_key, dep_name):
+                    nested_info = packages_map.get(f"{path_key}/node_modules/{dep_name}")
+                    if isinstance(nested_info, dict) and isinstance(nested_info.get("version"), str):
+                        graph.nested_copies.append(
+                            (node.name, dep_name, nested_info["version"], constraint)
+                        )
                     continue
                 graph.add_edge(node.name, dep_name, constraint, dep_type, "npm")
             if info.get("dependencies") is not None or info.get("peerDependencies") is not None:

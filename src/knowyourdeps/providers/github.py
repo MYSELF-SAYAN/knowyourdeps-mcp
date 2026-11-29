@@ -83,7 +83,17 @@ async def get_github_security_advisories(
             "first_patched_version", {}
         ).get("identifier")
 
-        is_affected = is_semver_in_range(target_version, affected_range) if affected_range else False
+        effective_range = affected_range
+        if (
+            effective_range
+            and "<" not in effective_range
+            and "|" not in effective_range
+            and isinstance(fixed_ver, str)
+            and re.fullmatch(r"v?\d+(?:\.\d+)*[0-9A-Za-z._-]*", fixed_ver.strip())
+        ):
+            effective_range = f"{effective_range}, < {fixed_ver.strip()}"
+
+        is_affected = is_semver_in_range(target_version, effective_range) if effective_range else False
 
         cwes = adv.get("cwe_ids") or [c.get("cwe_id") for c in adv.get("cwes", [])]
         cwe = cwes[0] if cwes else None

@@ -39,6 +39,17 @@ def compare_semver(v1: str, v2: str) -> int:
         return 0
 
 
+def _is_git_commit_range(rng: dict[str, Any]) -> bool:
+    """Return True for OSV GIT commit-hash ranges (never comparable as package semver versions)."""
+    if str(rng.get("type") or "").upper() == "GIT":
+        return True
+    for ev in rng.get("events", []):
+        for val in ev.values():
+            if isinstance(val, str) and re.fullmatch(r"[0-9a-f]{40}", val.strip()):
+                return True
+    return False
+
+
 def is_version_in_affected_range(target_version: str, affected_list: list[dict[str, Any]] | None = None) -> bool:
     """Determine whether target_version is affected by OSV advisory range data.
 
@@ -46,6 +57,7 @@ def is_version_in_affected_range(target_version: str, affected_list: list[dict[s
     - Explicit affected versions array
     - introduced <= target < fixed
     - introduced <= target <= last_affected
+    Ignores GIT commit-hash ranges (`type == 'GIT'`) that cannot be evaluated as package semver bounds.
     """
     if not target_version or target_version == "latest" or not affected_list:
         return False
@@ -58,8 +70,10 @@ def is_version_in_affected_range(target_version: str, affected_list: list[dict[s
         if isinstance(versions, list) and (target in versions or f"v{target}" in versions):
             return True
 
-        # 2. Ranges evaluation
+        # 2. Ranges evaluation (skip GIT commit-hash ranges)
         for rng in item.get("ranges", []):
+            if not isinstance(rng, dict) or _is_git_commit_range(rng):
+                continue
             introduced: str | None = None
             fixed: str | None = None
             last_affected: str | None = None
@@ -137,6 +151,8 @@ def parse_affected_range(affected_list: list[dict[str, Any]] | None = None) -> s
     parts: list[str] = []
     for item in affected_list:
         for rng in item.get("ranges", []):
+            if not isinstance(rng, dict) or _is_git_commit_range(rng):
+                continue
             introduced = ""
             upper = ""
             for event in rng.get("events", []):
@@ -160,11 +176,13 @@ def parse_affected_range(affected_list: list[dict[str, Any]] | None = None) -> s
 def parse_fixed_version(
     affected_list: list[dict[str, Any]] | None = None,
 ) -> str | None:
-    """Extract the lowest fixed version from OSV events list."""
+    """Extract the lowest fixed version from OSV ECOSYSTEM/SEMVER events list."""
     if not affected_list:
         return None
     for item in affected_list:
         for rng in item.get("ranges", []):
+            if not isinstance(rng, dict) or _is_git_commit_range(rng):
+                continue
             for event in rng.get("events", []):
                 if event.get("fixed"):
                     return event["fixed"]

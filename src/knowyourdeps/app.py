@@ -19,6 +19,7 @@ from knowyourdeps.models import (
     DependencyOriginsResult,
     FixGuidance,
     FixGuidanceInput,
+    FullDependencyMermaidInput,
     GenerateOverridesInput,
     GenerateRemediationMermaidInput,
     GenerateVulnerabilityMermaidInput,
@@ -62,6 +63,7 @@ from knowyourdeps.reporters import (
 from knowyourdeps.resolver import find_best_safe_version
 from knowyourdeps.simulator import simulate_upgrade
 from knowyourdeps.visualizer import (
+    generate_full_dependency_mermaid,
     generate_remediation_mermaid,
     generate_vulnerability_mermaid,
 )
@@ -320,6 +322,16 @@ async def api_visualize_remediation(
 ):
     """Render a sanitized Mermaid flowchart outlining ordered remediation steps."""
     return generate_remediation_mermaid(payload)
+
+
+@app.post("/api/visualize/dependency-graph", response_model=MermaidDiagramOutput, tags=["Visualizations"])
+async def api_visualize_full_dependency_graph(
+    payload: FullDependencyMermaidInput,
+    _auth: Annotated[str | None, Depends(verify_api_key)] = None,
+):
+    """Render a full visually styled Mermaid dependency graph including all transitive dependencies."""
+    client = get_http_client()
+    return await generate_full_dependency_mermaid(payload, client=client)
 
 
 @app.post("/api/preview/install", response_model=InstallPreviewResult, tags=["Remediation"])

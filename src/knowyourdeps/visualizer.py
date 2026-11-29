@@ -1,14 +1,23 @@
 """Valid, sanitized Mermaid flowchart generators for supply-chain risk & remediation workflows (npm & PyPI)."""
 
+import base64
 import itertools
+import json
 import re
+import zlib
+from collections import deque
 
+import httpx
+
+from knowyourdeps.graph import DepNode, build_dependency_graph, canonical_pkg_key
 from knowyourdeps.models import (
     DependencyOriginsInput,
+    FullDependencyMermaidInput,
     GenerateRemediationMermaidInput,
     GenerateVulnerabilityMermaidInput,
     MermaidDiagramOutput,
     PackageScanResult,
+    PackageTarget,
     SeverityLevel,
 )
 from knowyourdeps.origins import analyze_dependency_origins, origin_key, origins_lookup
@@ -479,4 +488,328 @@ def generate_install_preview_mermaid(
         mermaid_block=f"```mermaid\n{raw_mermaid}\n```",
         nodes_rendered=len(kept) + 1 + (1 if truncated > 0 else 0),
         truncated_count=truncated,
+    )
+
+
+def _sanitize_edge_label(raw: str) -> str:
+    """Make an edge constraint label safe inside Mermaid `-->|"..."|` delimiters."""
+    no_html = re.sub(r"<[^>]+>", " ", raw)
+    # Replace pipe '|' (which splits edge delimiters in older Mermaid) and quotes/brackets
+    cleaned = (
+        no_html.replace('"', "'")
+        .replace("||", " or ")
+        .replace("|", " or ")
+        .replace("[", "(")
+        .replace("]", ")")
+        .replace("{", "(")
+        .replace("}", ")")
+    )
+    collapsed = re.sub(r"\s+", " ", cleaned).strip()
+    return (collapsed[:29] + "...") if len(collapsed) > 32 else collapsed
+
+
+def build_mermaid_live_url(raw_mermaid: str, *, theme: str = "base") -> str:
+    """Encode a Mermaid diagram into a 1-click `https://mermaid.live/edit#pako:...` URL."""
+    payload = json.dumps(
+        {"code": raw_mermaid, "mermaid": {"theme": theme}, "autoSync": True, "updateDiagram": True},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    compressed = zlib.compress(payload, level=9)
+    encoded = base64.urlsafe_b64encode(compressed).decode("ascii")
+    return f"https://mermaid.live/edit#pako:{encoded}"
+
+
+async def generate_full_dependency_mermaid(
+    input_data: FullDependencyMermaidInput,
+    client: httpx.AsyncClient | None = None,
+) -> MermaidDiagramOutput:
+    """Render a complete, visually styled Mermaid dependency graph including all transitive dependencies.
+
+    Works directly from lockfiles, manifests, or single packages (without requiring a ScanResult) and
+    optionally overlays CVE severity colors when `scan_result` is provided.
+    """
+    pkg_targets = list(input_data.packages or [])
+    cve_overlay: dict[tuple[str, str], tuple[int, SeverityLevel]] = {}
+    if input_data.scan_result:
+        for sp in input_data.scan_result.packages:
+            if not any(
+                p.ecosystem == sp.ecosystem and canonical_pkg_key(p.name, p.ecosystem) == canonical_pkg_key(sp.name, sp.ecosystem)
+                for p in pkg_targets
+            ):
+                pkg_targets.append(
+                    PackageTarget(name=sp.name, version=sp.version, ecosystem=sp.ecosystem, group=sp.group)
+                )
+            active_cnt = _active_cve_count(sp)
+            if sp.status == "vulnerable" and active_cnt > 0:
+                cve_overlay[(sp.ecosystem, canonical_pkg_key(sp.name, sp.ecosystem))] = (
+                    active_cnt,
+                    _worst_severity(sp),
+                )
+
+    has_inputs = bool(pkg_targets or input_data.lockfile_content is not None or input_data.manifest_content is not None)
+    graph = await build_dependency_graph(
+        packages=pkg_targets or None,
+        lockfile_content=input_data.lockfile_content,
+        manifest_content=input_data.manifest_content,
+        client=client if has_inputs else None,
+        populate_from_registry=bool(client is not None and has_inputs),
+        recursive=True,
+        max_depth=input_data.max_depth,
+    )
+
+    # Identify starting direct nodes (depth = 1)
+    direct_entries: list[tuple[str, str, str]] = []  # (node_key, dep_type, constraint)
+    if graph.root_edges:
+        for edge in graph.root_edges:
+            if not input_data.include_dev and "dev" in (edge.dep_type or "").lower():
+                continue
+            dk = canonical_pkg_key(edge.dependency, edge.ecosystem)
+            if dk in graph.nodes:
+                direct_entries.append((dk, edge.dep_type, edge.constraint))
+    else:
+        for dk in sorted(graph.direct_keys()):
+            n = graph.nodes.get(dk)
+            if not n:
+                continue
+            if not input_data.include_dev and "dev" in (n.group or "").lower():
+                continue
+            direct_entries.append((dk, n.group, "*"))
+
+    # Deduplicate direct_entries keeping first seen
+    seen_direct: set[str] = set()
+    clean_direct_entries: list[tuple[str, str, str]] = []
+    for dk, dt, dc in direct_entries:
+        if dk not in seen_direct:
+            seen_direct.add(dk)
+            clean_direct_entries.append((dk, dt, dc))
+
+    # BFS over the graph up to max_depth and max_nodes
+    budget = max(2, input_data.max_nodes - 1)
+    kept_nodes: dict[str, DepNode] = {}
+    node_depth: dict[str, int] = {}
+    node_is_dev: dict[str, bool] = {}
+    root_links: list[tuple[str, str]] = []  # (dst_key, constraint)
+    pkg_links: list[tuple[str, str, str, bool]] = []  # (src_key, dst_key, constraint, is_cycle)
+    in_degree: dict[str, int] = {}
+    truncated = 0
+    max_depth_rendered = 0
+
+    queue: deque[tuple[str, int]] = deque()
+    for dk, dt, dc in clean_direct_entries:
+        if len(kept_nodes) >= budget:
+            truncated += 1
+            continue
+        node = graph.nodes[dk]
+        kept_nodes[dk] = node
+        node_depth[dk] = 1
+        node_is_dev[dk] = "dev" in (dt or "").lower() or "dev" in (node.group or "").lower()
+        root_links.append((dk, dc))
+        max_depth_rendered = max(max_depth_rendered, 1)
+        queue.append((dk, 1))
+
+    visited_edges: set[tuple[str, str]] = set()
+    while queue:
+        src_key, depth = queue.popleft()
+        if depth >= input_data.max_depth:
+            continue
+        src_node = graph.nodes.get(src_key)
+        if not src_node:
+            continue
+
+        for edge in src_node.edges_out:
+            if not input_data.include_dev and "dev" in (edge.dep_type or "").lower():
+                continue
+            dst_key = canonical_pkg_key(edge.dependency, edge.ecosystem)
+            dst_node = graph.nodes.get(dst_key)
+            if not dst_node:
+                continue
+            if not input_data.include_dev and "dev" in (dst_node.group or "").lower():
+                continue
+
+            if dst_key not in kept_nodes:
+                if len(kept_nodes) >= budget:
+                    truncated += 1
+                    continue
+                kept_nodes[dst_key] = dst_node
+                node_depth[dst_key] = depth + 1
+                node_is_dev[dst_key] = "dev" in (dst_node.group or "").lower()
+                max_depth_rendered = max(max_depth_rendered, depth + 1)
+                queue.append((dst_key, depth + 1))
+
+            if (src_key, dst_key) not in visited_edges:
+                visited_edges.add((src_key, dst_key))
+                is_cycle = node_depth.get(dst_key, depth + 1) <= depth and dst_key != src_key
+                pkg_links.append((src_key, dst_key, edge.constraint, is_cycle))
+                in_degree[dst_key] = in_degree.get(dst_key, 0) + 1
+
+    # Also include private nested npm copies if within node budget
+    nested_nodes: list[tuple[str, str, str, str, str]] = []  # (parent_key, nested_id, child_name, ver, spec)
+    seen_nested: set[tuple[str, str, str]] = set()
+    for p_name, c_name, c_ver, c_spec in graph.nested_copies:
+        p_key = canonical_pkg_key(p_name, "npm")
+        if p_key not in kept_nodes or (p_name, c_name, c_ver) in seen_nested:
+            continue
+        if len(kept_nodes) + len(nested_nodes) >= budget:
+            truncated += 1
+            continue
+        seen_nested.add((p_name, c_name, c_ver))
+        nested_id = sanitize_mermaid_id(f"nest_npm_{p_name}_{c_name}_{c_ver}")
+        nested_nodes.append((p_key, nested_id, c_name, c_ver, c_spec))
+
+    # Build Mermaid output with universal %%{init}%% theme & curved basis edges
+    init_header = (
+        f"%%{{init: {{'theme': '{input_data.theme}', "
+        f"'flowchart': {{'curve': 'basis', 'nodeSpacing': 28, 'rankSpacing': 55}}}}}}%%"
+    )
+    lines: list[str] = [init_header, f"flowchart {input_data.direction}"]
+
+    proj_lbl = sanitize_mermaid_label(input_data.project_name or "Your Project")
+    lines.append(f'  app_root(["{proj_lbl}"]):::rootNode')
+
+    node_id_map: dict[str, str] = {}
+    used_node_ids: set[str] = {"app_root", "more_deps"}
+    for idx, (dk, node) in enumerate(kept_nodes.items()):
+        candidate_id = sanitize_mermaid_id(f"pkg_{node.ecosystem}_{node.name}")
+        if candidate_id in used_node_ids:
+            candidate_id = f"{candidate_id[:43]}_{idx}"
+        used_node_ids.add(candidate_id)
+        node_id_map[dk] = candidate_id
+
+    def _render_node_decl(dk: str, indent: str = "  ") -> str:
+        node = kept_nodes[dk]
+        nid = node_id_map[dk]
+        depth_val = node_depth.get(dk, 2)
+        deg = in_degree.get(dk, 0)
+        ver_str = f"@{node.installed_version}" if node.installed_version else ""
+        cve_info = cve_overlay.get((node.ecosystem, dk))
+
+        tags: list[str] = []
+        if depth_val == 1:
+            tags.append("dev" if node_is_dev.get(dk) else "direct")
+        elif deg >= 2:
+            tags.append(f"shared x{deg}")
+        if cve_info:
+            cnt, sev = cve_info
+            tags.append(f"{cnt} {sev}")
+
+        suffix = f" [{', '.join(tags)}]" if tags else ""
+        lbl = sanitize_mermaid_label(f"{node.name}{ver_str}{suffix}")
+
+        if cve_info:
+            sev = cve_info[1]
+            cls = "vulnCrit" if sev == "CRITICAL" else ("vulnHigh" if sev == "HIGH" else "vulnMed")
+        elif depth_val == 1:
+            cls = "devNode" if node_is_dev.get(dk) else "directNode"
+        elif deg >= 2:
+            cls = "hubNode"
+        else:
+            cls = "transNode"
+
+        # Distinct shapes: hexagon for shared hubs, rounded parens for packages
+        if deg >= 2 and depth_val > 1:
+            return f'{indent}{nid}{{{{"{lbl}"}}}}:::{cls}'
+        return f'{indent}{nid}("{lbl}"):::{cls}'
+
+    if input_data.group_by == "ecosystem":
+        npm_keys = [dk for dk, n in kept_nodes.items() if n.ecosystem == "npm"]
+        pypi_keys = [dk for dk, n in kept_nodes.items() if n.ecosystem == "pypi"]
+        if npm_keys:
+            lines.append('  subgraph sg_npm["Node.js (npm)"]')
+            for dk in npm_keys:
+                lines.append(_render_node_decl(dk, "    "))
+            for _pk, nid, cname, cver, _cs in nested_nodes:
+                nlbl = sanitize_mermaid_label(f"{cname}@{cver} [nested]")
+                lines.append(f'    {nid}("{nlbl}"):::nestedNode')
+            lines.append("  end")
+        if pypi_keys:
+            lines.append('  subgraph sg_pypi["Python (PyPI)"]')
+            for dk in pypi_keys:
+                lines.append(_render_node_decl(dk, "    "))
+            lines.append("  end")
+    elif input_data.group_by == "layer":
+        dir_keys = [dk for dk in kept_nodes if node_depth.get(dk, 2) == 1]
+        tr_keys = [dk for dk in kept_nodes if node_depth.get(dk, 2) > 1]
+        if dir_keys:
+            lines.append('  subgraph sg_direct["Direct Dependencies"]')
+            for dk in dir_keys:
+                lines.append(_render_node_decl(dk, "    "))
+            lines.append("  end")
+        if tr_keys or nested_nodes:
+            lines.append('  subgraph sg_transitive["Transitive Dependencies"]')
+            for dk in tr_keys:
+                lines.append(_render_node_decl(dk, "    "))
+            for _pk, nid, cname, cver, _cs in nested_nodes:
+                nlbl = sanitize_mermaid_label(f"{cname}@{cver} [nested]")
+                lines.append(f'    {nid}("{nlbl}"):::nestedNode')
+            lines.append("  end")
+    else:
+        for dk in kept_nodes:
+            lines.append(_render_node_decl(dk, "  "))
+        for _pk, nid, cname, cver, _cs in nested_nodes:
+            nlbl = sanitize_mermaid_label(f"{cname}@{cver} [nested]")
+            lines.append(f'  {nid}("{nlbl}"):::nestedNode')
+
+    edges_rendered = 0
+    for dk, spec in root_links:
+        if dk not in node_id_map:
+            continue
+        if input_data.show_edge_constraints and spec and spec != "*":
+            elbl = _sanitize_edge_label(spec)
+            lines.append(f'  app_root -->|"{elbl}"| {node_id_map[dk]}')
+        else:
+            lines.append(f"  app_root --> {node_id_map[dk]}")
+        edges_rendered += 1
+
+    for src_k, dst_k, spec, is_cycle in pkg_links:
+        if src_k not in node_id_map or dst_k not in node_id_map:
+            continue
+        if is_cycle:
+            lines.append(f'  {node_id_map[src_k]} -.->|"cycle"| {node_id_map[dst_k]}')
+        elif input_data.show_edge_constraints and spec and spec != "*":
+            elbl = _sanitize_edge_label(spec)
+            lines.append(f'  {node_id_map[src_k]} -->|"{elbl}"| {node_id_map[dst_k]}')
+        else:
+            lines.append(f"  {node_id_map[src_k]} --> {node_id_map[dst_k]}")
+        edges_rendered += 1
+
+    for p_key, nid, _cname, cver, _cs in nested_nodes:
+        nlbl = _sanitize_edge_label(f"nested {cver}")
+        lines.append(f'  {node_id_map[p_key]} -.->|"{nlbl}"| {nid}')
+        edges_rendered += 1
+
+    if truncated > 0:
+        trunc_lbl = sanitize_mermaid_label(f"+{truncated} more transitive dependencies omitted")
+        lines.append(f'  more_deps["{trunc_lbl}"]:::transNode')
+        lines.append("  app_root -.-> more_deps")
+
+    lines.extend(
+        [
+            "  classDef rootNode fill:#0f172a,stroke:#334155,color:#f8fafc",
+            "  classDef directNode fill:#dbeafe,stroke:#1d4ed8,color:#1e3a8a",
+            "  classDef devNode fill:#e2e8f0,stroke:#475569,color:#334155",
+            "  classDef transNode fill:#f8fafc,stroke:#64748b,color:#1e293b",
+            "  classDef hubNode fill:#ede9fe,stroke:#6d28d9,color:#4c1d95",
+            "  classDef nestedNode fill:#ffedd5,stroke:#c2410c,color:#7c2d12",
+            "  classDef vulnCrit fill:#fee2e2,stroke:#b91c1c,color:#7f1d1d",
+            "  classDef vulnHigh fill:#ffedd5,stroke:#ea580c,color:#7c2d12",
+            "  classDef vulnMed fill:#fef9c3,stroke:#a16207,color:#713f12",
+        ]
+    )
+
+    raw_mermaid = "\n".join(lines)
+    direct_cnt = sum(1 for d in node_depth.values() if d == 1)
+    trans_cnt = sum(1 for d in node_depth.values() if d > 1) + len(nested_nodes)
+    total_nodes = 1 + len(kept_nodes) + len(nested_nodes) + (1 if truncated > 0 else 0)
+
+    return MermaidDiagramOutput(
+        diagram_type="full_dependency_graph",
+        raw_mermaid=raw_mermaid,
+        mermaid_block=f"```mermaid\n{raw_mermaid}\n```",
+        nodes_rendered=total_nodes,
+        truncated_count=truncated,
+        edges_rendered=edges_rendered,
+        max_depth_rendered=max_depth_rendered,
+        mermaid_live_url=build_mermaid_live_url(raw_mermaid, theme=input_data.theme),
+        direct_nodes_count=direct_cnt,
+        transitive_nodes_count=trans_cnt,
     )

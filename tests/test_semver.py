@@ -91,3 +91,33 @@ def test_parse_affected_range_and_fixed():
     ]
     assert parse_affected_range(affected) == ">= 1.0.0, < 1.2.5"
     assert parse_fixed_version(affected) == "1.2.5"
+
+
+def test_git_commit_ranges_ignored_and_calendar_versions_handled():
+    """PYSEC OSV entries include 40-char GIT SHA ranges alongside ECOSYSTEM ranges; SHAs must never match versions."""
+    affected = [
+        {
+            "ranges": [
+                {
+                    "type": "GIT",
+                    "repo": "https://github.com/certifi/python-certifi",
+                    "events": [
+                        {"introduced": "0"},
+                        {"fixed": "bd8153872e9c6fc98f4023df9c2deaffea2fa463"},
+                    ],
+                },
+                {
+                    "type": "ECOSYSTEM",
+                    "events": [
+                        {"introduced": "2021.5.30"},
+                        {"fixed": "2024.7.4"},
+                    ],
+                },
+            ],
+            "versions": ["2024.6.2"],
+        }
+    ]
+    assert is_version_in_affected_range("2026.11.20", affected) is False
+    assert is_version_in_affected_range("2024.6.2", affected) is True
+    assert parse_affected_range(affected) == ">= 2021.5.30, < 2024.7.4"
+    assert parse_fixed_version(affected) == "2024.7.4"

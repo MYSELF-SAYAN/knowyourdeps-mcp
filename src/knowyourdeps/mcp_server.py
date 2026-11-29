@@ -26,6 +26,7 @@ from knowyourdeps.models import (
     Ecosystem,
     FixGuidance,
     FixGuidanceInput,
+    FullDependencyMermaidInput,
     GenerateOverridesInput,
     GenerateRemediationMermaidInput,
     GenerateVulnerabilityMermaidInput,
@@ -68,6 +69,9 @@ from knowyourdeps.reporters import (
 )
 from knowyourdeps.resolver import find_best_safe_version
 from knowyourdeps.simulator import simulate_upgrade
+from knowyourdeps.visualizer import (
+    generate_full_dependency_mermaid as run_generate_full_dependency_mermaid,
+)
 from knowyourdeps.visualizer import (
     generate_remediation_mermaid as run_generate_remediation_mermaid,
 )
@@ -787,6 +791,68 @@ async def preview_package_install(
                 scan_cves=scan_cves,
                 include_mermaid=include_mermaid,
             ),
+        )
+
+    return await _run_tool_async(_run)
+
+
+# ---------------------------------------------------------------------------
+# Tool 19: generate_full_dependency_mermaid
+# ---------------------------------------------------------------------------
+@mcp.tool()
+async def generate_full_dependency_mermaid(
+    packages: list[PackageTarget] | None = None,
+    lockfile_content: JsonContent | list[str] | None = None,
+    manifest_content: JsonContent | list[str] | None = None,
+    scan_result: ScanResult | None = None,
+    project_name: str = "Your Project",
+    direction: Literal["LR", "TD"] = "LR",
+    group_by: Literal["ecosystem", "layer", "none"] = "ecosystem",
+    theme: Literal["base", "default", "dark", "forest", "neutral"] = "base",
+    include_dev: bool = True,
+    show_edge_constraints: bool = True,
+    max_depth: int = 6,
+    max_nodes: int = 150,
+) -> MermaidDiagramOutput:
+    """Generate a visually styled, universal Mermaid flowchart of ALL direct and transitive dependencies.
+
+    Works directly from lockfiles, manifests, or single packages (without needing a ScanResult first),
+    supports optional CVE severity overlays, subgraph grouping, curved layouts, cycle/nested-copy edges,
+    and returns a 1-click `mermaid_live_url` preview link compatible with Mermaid Live, GitHub, VS Code, and Notion.
+
+    Args:
+        packages: Optional list of PackageTarget items (e.g. single package@version to expand from registry).
+        lockfile_content: Optional package-lock.json, yarn.lock, pnpm-lock.yaml, uv.lock, or poetry.lock content.
+        manifest_content: Optional package.json, requirements.txt, or pyproject.toml content.
+        scan_result: Optional ScanResult to overlay CVE severity colors onto graph nodes.
+        project_name: Root node title displayed in the graph.
+        direction: Flowchart direction ('LR' or 'TD').
+        group_by: Subgraph grouping ('ecosystem', 'layer', or 'none').
+        theme: Mermaid %%{init}%% theme ('base', 'default', 'dark', 'forest', 'neutral').
+        include_dev: Include devDependencies / dev dependency groups.
+        show_edge_constraints: Label arrows with semver / PEP 440 version constraints.
+        max_depth: Maximum recursive dependency depth (1-10, default 6).
+        max_nodes: Maximum nodes before summarizing deeper leaves (10-500, default 150).
+    """
+
+    async def _run() -> MermaidDiagramOutput:
+        client = get_http_client()
+        return await run_generate_full_dependency_mermaid(
+            FullDependencyMermaidInput(
+                packages=packages,
+                lockfile_content=lockfile_content,
+                manifest_content=manifest_content,
+                scan_result=scan_result,
+                project_name=project_name,
+                direction=direction,
+                group_by=group_by,
+                theme=theme,
+                include_dev=include_dev,
+                show_edge_constraints=show_edge_constraints,
+                max_depth=max_depth,
+                max_nodes=max_nodes,
+            ),
+            client=client,
         )
 
     return await _run_tool_async(_run)

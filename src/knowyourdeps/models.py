@@ -503,12 +503,58 @@ class GenerateRemediationMermaidInput(BaseModel):
 
 
 class MermaidDiagramOutput(BaseModel):
-    diagram_type: Literal["vulnerability_tree", "remediation_flow", "install_preview"]
+    diagram_type: Literal["vulnerability_tree", "remediation_flow", "install_preview", "full_dependency_graph"]
     raw_mermaid: str
     mermaid_block: str
     nodes_rendered: int = 0
     truncated_count: int = 0
     steps_count: int = 0
+    edges_rendered: int = 0
+    max_depth_rendered: int = 0
+    mermaid_live_url: str | None = None
+    direct_nodes_count: int = 0
+    transitive_nodes_count: int = 0
+
+
+class FullDependencyMermaidInput(BaseModel):
+    packages: list[PackageTarget] | None = Field(
+        None,
+        description="Optional list of packages (or single package@version) to expand and visualize",
+    )
+    lockfile_content: JsonContent | list[str] | None = Field(
+        None,
+        description="Optional lockfile content (package-lock.json, yarn.lock, pnpm-lock.yaml, uv.lock, poetry.lock)",
+    )
+    manifest_content: JsonContent | list[str] | None = Field(
+        None,
+        description="Optional manifest content (package.json, requirements.txt, pyproject.toml)",
+    )
+    scan_result: ScanResult | None = Field(
+        None,
+        description="Optional ScanResult to overlay CVE counts and severity colors onto graph nodes",
+    )
+    project_name: str = Field("Your Project", description="Root node title in the diagram")
+    direction: Literal["LR", "TD"] = Field("LR", description="Mermaid flowchart direction ('LR' or 'TD')")
+    group_by: Literal["ecosystem", "layer", "none"] = Field(
+        "ecosystem",
+        description="Subgraph grouping strategy: 'ecosystem' (npm vs PyPI), 'layer' (Direct vs Transitive), or 'none'",
+    )
+    theme: Literal["base", "default", "dark", "forest", "neutral"] = Field(
+        "base",
+        description="Mermaid %%{init}%% visual theme supported across Mermaid Live, GitHub, and VS Code",
+    )
+    include_dev: bool = Field(True, description="Include devDependencies / dev dependency groups")
+    show_edge_constraints: bool = Field(
+        True,
+        description="Render semver/PEP 440 version constraints as quoted labels on dependency arrows",
+    )
+    max_depth: int = Field(6, ge=1, le=10, description="Maximum recursive traversal depth (1-10)")
+    max_nodes: int = Field(
+        150,
+        ge=10,
+        le=500,
+        description="Maximum nodes to render before summarizing deeper leaves (10-500)",
+    )
 
 
 # ---------------------------------------------------------------------------

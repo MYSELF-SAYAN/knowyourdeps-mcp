@@ -1,23 +1,34 @@
 """Unit tests for Mermaid flowchart visualizers (`visualizer.py`)."""
 
+import base64
+import json
 import re
+import zlib
 
+import httpx
 import pytest
+import respx
 
 from knowyourdeps.models import (
     DependencyOriginsResult,
+    FullDependencyMermaidInput,
     GenerateRemediationMermaidInput,
     GenerateVulnerabilityMermaidInput,
     OverrideResolutionsResult,
     PackageOriginInfo,
     PackageOverrideItem,
     PackageScanResult,
+    PackageTarget,
     ScanResult,
     UpgradePlan,
     UpgradeStep,
     VulnerabilityRecord,
 )
-from knowyourdeps.visualizer import generate_remediation_mermaid, generate_vulnerability_mermaid
+from knowyourdeps.visualizer import (
+    generate_full_dependency_mermaid,
+    generate_remediation_mermaid,
+    generate_vulnerability_mermaid,
+)
 
 
 def _polyglot_scan_and_origins() -> tuple[ScanResult, DependencyOriginsResult]:
@@ -204,3 +215,230 @@ def test_remediation_mermaid_steps_and_clean_state():
     assert "Heal Sub-Trees via express" in out.raw_mermaid
     assert "Review Major Bumps or Alternatives" in out.raw_mermaid
     assert not re.search(r"<(br|b|span|div)\b", out.raw_mermaid, flags=re.IGNORECASE)
+
+
+def _decode_mermaid_live_url(url: str) -> dict:
+    assert url.startswith("https://mermaid.live/edit#pako:")
+    b64_part = url.split("#pako:", 1)[1]
+    padded = b64_part + "=" * (-len(b64_part) % 4)
+    raw = zlib.decompress(base64.urlsafe_b64decode(padded))
+    return json.loads(raw.decode("utf-8"))
+
+
+@pytest.mark.asyncio
+async def test_full_dependency_mermaid_npm_lockfile_hub_and_nested_copy():
+    lockfile = {
+        "name": "demo-app",
+        "lockfileVersion": 3,
+        "packages": {
+            "": {"name": "demo-app", "dependencies": {"express": "^4.18.0", "debug": "^4.3.4"}},
+            "node_modules/express": {"version": "4.18.2", "dependencies": {"ms": "^2.0.0", "qs": "6.11.0"}},
+            "node_modules/debug": {"version": "4.3.4", "dependencies": {"ms": "2.1.2"}},
+            "node_modules/ms": {"version": "2.1.2"},
+            "node_modules/qs": {"version": "6.11.2"},
+            "node_modules/express/node_modules/qs": {"version": "6.11.0"},
+        },
+    }
+    out = await generate_full_dependency_mermaid(
+        FullDependencyMermaidInput(
+            lockfile_content=lockfile,
+            project_name="Demo App",
+            direction="LR",
+            group_by="ecosystem",
+        )
+    )
+    assert out.diagram_type == "full_dependency_graph"
+    assert out.direct_nodes_count == 2
+    assert out.transitive_nodes_count >= 2
+    assert out.edges_rendered >= 4
+    assert out.max_depth_rendered >= 2
+    assert out.mermaid_block.startswith("```mermaid\n%%{init:")
+    assert "flowchart LR" in out.raw_mermaid
+    # Shared hub 'ms' should use hexagon syntax {{...}}
+    assert "{{" in out.raw_mermaid
+    # Nested node_modules copy should render as a dotted edge
+    assert "-.->" in out.raw_mermaid
+    assert "nested" in out.raw_mermaid
+    # Valid mermaid.live pako round-trip
+    decoded = _decode_mermaid_live_url(out.mermaid_live_url)
+    assert decoded["code"] == out.raw_mermaid
+    assert not re.search(r"<(br|b|span|div)\b", out.raw_mermaid, flags=re.IGNORECASE)
+
+
+@pytest.mark.asyncio
+async def test_full_dependency_mermaid_pypi_uv_lock_and_unlocked_requirements():
+    uv_lock = """
+version = 1
+
+[[package]]
+name = "my-service"
+version = "0.1.0"
+dependencies = [{ name = "requests" }]
+
+[[package]]
+name = "requests"
+version = "2.31.0"
+dependencies = [{ name = "urllib3" }, { name = "certifi" }]
+
+[[package]]
+name = "urllib3"
+version = "2.0.7"
+
+[[package]]
+name = "certifi"
+version = "2024.2.2"
+"""
+    out = await generate_full_dependency_mermaid(
+        FullDependencyMermaidInput(
+            lockfile_content=uv_lock,
+            project_name="PyService",
+            group_by="ecosystem",
+        )
+    )
+    assert out.diagram_type == "full_dependency_graph"
+    assert "Python (PyPI)" in out.raw_mermaid
+    assert "requests@2.31.0" in out.raw_mermaid
+    assert "urllib3@2.0.7" in out.raw_mermaid
+    assert "certifi@2024.2.2" in out.raw_mermaid
+
+    # Also verify un-locked single package / requirements expansion uses recursive resolver
+    with respx.mock() as mock:
+        mock.get("https://pypi.org/pypi/flask/3.0.3/json").mock(
+            return_value=httpx.Response(
+                200,
+                json={"info": {"requires_dist": ["werkzeug (>=3.0.0)", "click (>=8.1.3)"]}},
+            )
+        )
+        mock.get("https://pypi.org/pypi/werkzeug/json").mock(
+            return_value=httpx.Response(200, json={"releases": {"3.0.3": [{}]}})
+        )
+        mock.get("https://pypi.org/pypi/werkzeug/3.0.3/json").mock(
+            return_value=httpx.Response(
+                200,
+                json={"info": {"requires_dist": ["markupsafe (>=2.1.1)"]}},
+            )
+        )
+        mock.get("https://pypi.org/pypi/click/json").mock(
+            return_value=httpx.Response(200, json={"releases": {"8.1.7": [{}]}})
+        )
+        mock.get("https://pypi.org/pypi/click/8.1.7/json").mock(
+            return_value=httpx.Response(200, json={"info": {"requires_dist": []}})
+        )
+        mock.get("https://pypi.org/pypi/markupsafe/json").mock(
+            return_value=httpx.Response(200, json={"releases": {"2.1.5": [{}]}})
+        )
+        mock.get("https://pypi.org/pypi/markupsafe/2.1.5/json").mock(
+            return_value=httpx.Response(200, json={"info": {"requires_dist": []}})
+        )
+
+        async with httpx.AsyncClient() as client:
+            out_unlocked = await generate_full_dependency_mermaid(
+                FullDependencyMermaidInput(
+                    packages=[PackageTarget(name="flask", version="3.0.3", ecosystem="pypi")],
+                    project_name="Flask Preview",
+                ),
+                client=client,
+            )
+    assert "werkzeug@3.0.3" in out_unlocked.raw_mermaid
+    assert "markupsafe@2.1.5" in out_unlocked.raw_mermaid
+    assert "click@8.1.7" in out_unlocked.raw_mermaid
+
+
+@pytest.mark.asyncio
+async def test_full_dependency_mermaid_adversarial_safety_cycles_and_truncation():
+    # Package named 'end' (Mermaid keyword), scoped '@scope/pkg', '||' constraints, and cycle a <-> b
+    lockfile = {
+        "name": "adversarial",
+        "lockfileVersion": 3,
+        "packages": {
+            "": {"name": "adversarial", "dependencies": {"end": "^1.0.0 || ^2.0.0", "@scope/pkg": "^1.0.0", "a": "1.0.0"}},
+            "node_modules/end": {"version": "2.0.0"},
+            "node_modules/@scope/pkg": {"version": "1.0.0", "dependencies": {"c": "1.0.0"}},
+            "node_modules/a": {"version": "1.0.0", "dependencies": {"b": "1.0.0"}},
+            "node_modules/b": {"version": "1.0.0", "dependencies": {"a": "1.0.0"}},
+            "node_modules/c": {"version": "1.0.0"},
+        },
+    }
+    out = await generate_full_dependency_mermaid(
+        FullDependencyMermaidInput(
+            lockfile_content=lockfile,
+            project_name="Edge Cases",
+            max_nodes=10,
+        )
+    )
+    # No bare 'end' node ID (must be prefixed with pkg_npm_...)
+    assert "pkg_npm_end" in out.raw_mermaid
+    # '||' in constraint must be sanitized so it doesn't break Mermaid edge label delimiters
+    assert "||" not in out.raw_mermaid
+    assert " or " in out.raw_mermaid
+    # Cycle back-edge rendered as dotted edge
+    assert "cycle" in out.raw_mermaid
+    assert not re.search(r"<(br|b|span|div)\b", out.raw_mermaid, flags=re.IGNORECASE)
+
+    # Test max_nodes truncation
+    big_lock = {
+        "name": "big",
+        "lockfileVersion": 3,
+        "packages": {
+            "": {"name": "big", "dependencies": {f"pkg-{i}": "1.0.0" for i in range(15)}},
+            **{f"node_modules/pkg-{i}": {"version": "1.0.0"} for i in range(15)},
+        },
+    }
+    out_trunc = await generate_full_dependency_mermaid(
+        FullDependencyMermaidInput(lockfile_content=big_lock, max_nodes=10)
+    )
+    assert out_trunc.truncated_count > 0
+    assert "more transitive dependencies omitted" in out_trunc.raw_mermaid
+
+
+@pytest.mark.asyncio
+async def test_full_dependency_mermaid_layer_grouping_and_cve_overlay():
+    lockfile = {
+        "name": "layered",
+        "lockfileVersion": 3,
+        "packages": {
+            "": {"name": "layered", "dependencies": {"axios": "1.6.0"}},
+            "node_modules/axios": {"version": "1.6.0", "dependencies": {"follow-redirects": "1.15.4"}},
+            "node_modules/follow-redirects": {"version": "1.15.4"},
+        },
+    }
+    scan = ScanResult(
+        scan_timestamp="2026-11-29T00:00:00Z",
+        total_packages_scanned=2,
+        total_vulnerabilities=1,
+        critical_count=1,
+        high_count=0,
+        medium_count=0,
+        low_count=0,
+        packages=[
+            PackageScanResult(
+                name="follow-redirects",
+                version="1.15.4",
+                ecosystem="npm",
+                status="vulnerable",
+                vulnerabilities=[
+                    VulnerabilityRecord(
+                        id="CVE-2024-28849",
+                        severity="CRITICAL",
+                        title="Improper handling",
+                        affects_installed_version=True,
+                    )
+                ],
+            )
+        ],
+        clean_packages=["axios"],
+        vulnerable_packages=["follow-redirects"],
+    )
+    out = await generate_full_dependency_mermaid(
+        FullDependencyMermaidInput(
+            lockfile_content=lockfile,
+            scan_result=scan,
+            group_by="layer",
+            direction="TD",
+        )
+    )
+    assert "flowchart TD" in out.raw_mermaid
+    assert "Direct Dependencies" in out.raw_mermaid
+    assert "Transitive" in out.raw_mermaid
+    assert "1 CRITICAL" in out.raw_mermaid
+    assert "vulnCrit" in out.raw_mermaid
