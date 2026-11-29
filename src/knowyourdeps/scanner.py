@@ -6,10 +6,14 @@ import re
 from datetime import UTC, datetime
 
 import httpx
-from packaging.requirements import Requirement
 
 from knowyourdeps.config import settings
 from knowyourdeps.dedup import deduplicate_advisories
+from knowyourdeps.graph import (
+    canonical_pkg_key,
+    fetch_version_dependencies,
+    resolve_best_matching_version,
+)
 from knowyourdeps.models import (
     PackageScanResult,
     PackageTarget,
@@ -25,7 +29,7 @@ from knowyourdeps.providers.github import (
 from knowyourdeps.providers.npm import get_npm_metadata
 from knowyourdeps.providers.nvd import enrich_cve_with_nvd
 from knowyourdeps.providers.osv import query_osv_vulnerabilities
-from knowyourdeps.providers.pypi import get_pypi_metadata, get_pypi_version_metadata
+from knowyourdeps.providers.pypi import get_pypi_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -39,71 +43,80 @@ def _extract_version_from_spec(spec_text: str) -> str:
 async def resolve_transitive_dependencies(
     client: httpx.AsyncClient,
     packages: list[PackageTarget],
+    *,
+    max_depth: int = 3,
+    max_packages: int = 120,
+    marker_env: dict[str, str] | None = None,
 ) -> list[PackageTarget]:
-    """Discover direct supply chain dependencies of target packages (requires_dist for Python, dependencies for npm)."""
-    additional: list[PackageTarget] = []
-    seen = {(p.ecosystem, p.name.lower()) for p in packages}
+    """Recursively discover transitive supply chain dependencies (`A -> B -> C -> D`) via registry constraints.
 
-    for pkg in packages:
-        try:
-            if pkg.ecosystem == "pypi":
-                meta = None
-                if pkg.version and pkg.version != "latest":
-                    meta = await get_pypi_version_metadata(client, pkg.name, pkg.version)
-                if meta is None:
-                    meta = await get_pypi_metadata(client, pkg.name)
-                if meta:
-                    requires = meta.get("info", {}).get("requires_dist") or []
-                    for req_str in requires:
-                        try:
-                            clean_req = Requirement(req_str)
-                            # Skip optional extra-only dependencies (e.g. "; extra == 'dev'")
-                            if clean_req.marker and "extra" in str(clean_req.marker):
-                                continue
-                            dep_name = clean_req.name
-                            key = ("pypi", dep_name.lower())
-                            if key not in seen:
-                                seen.add(key)
-                                resolved_ver = _extract_version_from_spec(str(clean_req.specifier))
-                                additional.append(
-                                    PackageTarget(
-                                        name=dep_name,
-                                        version=resolved_ver,
-                                        ecosystem="pypi",
-                                        group="transitive-dependency",
-                                    )
-                                )
-                        except Exception as e:
-                            logger.debug("Failed to parse requirement %s: %s", req_str, e)
-                            continue
-            elif pkg.ecosystem == "npm":
-                meta = await get_npm_metadata(client, pkg.name)
-                if meta:
-                    versions_map = meta.get("versions", {})
-                    latest_ver = meta.get("dist-tags", {}).get("latest")
-                    target_key = (
-                        pkg.version
-                        if (pkg.version and pkg.version != "latest" and pkg.version in versions_map)
-                        else latest_ver
+    Uses full PEP 508 environment markers (`python_version`, `sys_platform`, `extra`) for PyPI and
+    dependency metadata for npm, resolving each discovered child to the highest satisfying published version
+    when available (falling back gracefully to constraint floor if registry versions are unavailable).
+    """
+    additional: list[PackageTarget] = []
+    seen: set[tuple[str, str]] = {(p.ecosystem, canonical_pkg_key(p.name, p.ecosystem)) for p in packages}
+    frontier: list[PackageTarget] = list(packages)
+    depth = 0
+
+    while frontier and depth < max_depth and len(additional) < max_packages:
+        next_frontier: list[PackageTarget] = []
+        for pkg in frontier:
+            if len(additional) >= max_packages:
+                break
+            try:
+                target_ver = pkg.version
+                if not target_ver or target_ver == "latest":
+                    resolved_root = await resolve_best_matching_version(client, pkg.name, ["*"], pkg.ecosystem)
+                    if resolved_root:
+                        target_ver = resolved_root
+                    elif pkg.ecosystem == "npm":
+                        meta = await get_npm_metadata(client, pkg.name)
+                        target_ver = (meta or {}).get("dist-tags", {}).get("latest", "latest")
+                    else:
+                        meta = await get_pypi_metadata(client, pkg.name)
+                        target_ver = (meta or {}).get("info", {}).get("version", "latest")
+
+                deps = await fetch_version_dependencies(
+                    client,
+                    pkg.name,
+                    target_ver,
+                    pkg.ecosystem,
+                    marker_env=marker_env,
+                )
+                for dep_name, dep_spec, dep_type in deps:
+                    if dep_type in ("optionalDependencies", "optionalPeerDependencies"):
+                        continue
+                    key = (pkg.ecosystem, canonical_pkg_key(dep_name, pkg.ecosystem))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+
+                    resolved_ver = await resolve_best_matching_version(
+                        client,
+                        dep_name,
+                        [dep_spec],
+                        pkg.ecosystem,
                     )
-                    ver_data = versions_map.get(target_key, {}) if target_key else {}
-                    deps = ver_data.get("dependencies", {})
-                    for dep_name, dep_constraint in deps.items():
-                        key = ("npm", dep_name.lower())
-                        if key not in seen:
-                            seen.add(key)
-                            resolved_ver = _extract_version_from_spec(str(dep_constraint))
-                            additional.append(
-                                PackageTarget(
-                                    name=dep_name,
-                                    version=resolved_ver,
-                                    ecosystem="npm",
-                                    group="transitive-dependency",
-                                )
-                            )
-        except Exception as e:
-            logger.debug("Failed to fetch metadata for %s: %s", pkg.name, e)
-            continue
+                    if not resolved_ver:
+                        resolved_ver = _extract_version_from_spec(dep_spec)
+
+                    child_target = PackageTarget(
+                        name=dep_name,
+                        version=resolved_ver,
+                        ecosystem=pkg.ecosystem,
+                        group="transitive-dependency",
+                    )
+                    additional.append(child_target)
+                    next_frontier.append(child_target)
+                    if len(additional) >= max_packages:
+                        break
+            except Exception as e:
+                logger.debug("Failed to resolve transitive deps for %s: %s", pkg.name, e)
+                continue
+
+        frontier = next_frontier
+        depth += 1
 
     return additional
 

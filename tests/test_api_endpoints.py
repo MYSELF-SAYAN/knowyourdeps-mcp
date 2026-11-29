@@ -109,7 +109,7 @@ def test_api_alternatives():
     assert data[0]["name"] in ["es-toolkit", "radash"]
 
 
-async def test_mcp_lists_all_17_tools_and_runs_new_remediation_tools():
+async def test_mcp_lists_all_18_tools_and_runs_new_remediation_tools():
     tools = await mcp.list_tools()
     names = {t.name for t in tools}
     assert {
@@ -121,8 +121,9 @@ async def test_mcp_lists_all_17_tools_and_runs_new_remediation_tools():
         "generate_override_resolutions",
         "generate_vulnerability_mermaid",
         "generate_remediation_mermaid",
+        "preview_package_install",
     }.issubset(names)
-    assert len(names) == 17
+    assert len(names) == 18
 
     import json
 
@@ -407,3 +408,30 @@ async def test_mcp_lists_all_17_tools_and_runs_new_remediation_tools():
         )
         assert not mcp_mmd.is_error
         assert "flowchart LR" in mcp_mmd.structured_content["raw_mermaid"]
+
+        # Test Tool 18: preview_package_install via FastAPI + FastMCP
+        api_preview = client.post(
+            "/api/preview/install",
+            json={
+                "package_name": "express",
+                "target_version": "4.21.1",
+                "ecosystem": "npm",
+                "lockfile_content": lock_payload,
+            },
+        )
+        assert api_preview.status_code == 200
+        assert api_preview.json()["resolved_version"] == "4.21.1"
+        assert api_preview.json()["total_upgraded_packages"] == 1
+        assert "```mermaid\nflowchart LR" in api_preview.json()["mermaid_diagram"]["mermaid_block"]
+
+        mcp_preview = await mcp.call_tool(
+            "preview_package_install",
+            {
+                "package_name": "express",
+                "target_version": "4.21.1",
+                "ecosystem": "npm",
+                "lockfile_content": lock_payload,
+            },
+        )
+        assert not mcp_preview.is_error
+        assert mcp_preview.structured_content["resolved_version"] == "4.21.1"

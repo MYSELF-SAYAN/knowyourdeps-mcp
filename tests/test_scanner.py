@@ -107,3 +107,40 @@ async def test_pypi_transitive_resolution_uses_pinned_version_and_skips_extras()
             werk = next(p for p in trans if p.name == "Werkzeug")
             assert werk.version == "2.2.2"
             assert werk.ecosystem == "pypi"
+
+
+@pytest.mark.asyncio
+async def test_resolve_transitive_dependencies_recursive_depth_and_real_version():
+    """resolve_transitive_dependencies recurses A -> B -> C and picks highest satisfying published version."""
+    from knowyourdeps.cache import cache
+    from knowyourdeps.scanner import resolve_transitive_dependencies
+
+    cache.clear()
+    with respx.mock() as mock:
+        mock.get("https://pypi.org/pypi/flask/2.2.2/json").mock(
+            return_value=httpx.Response(200, json={"info": {"requires_dist": ["Werkzeug>=2.2.2"]}})
+        )
+        mock.get("https://pypi.org/pypi/Werkzeug/json").mock(
+            return_value=httpx.Response(200, json={"releases": {"2.2.2": [{"yanked": False}], "3.1.3": [{"yanked": False}]}})
+        )
+        mock.get("https://pypi.org/pypi/Werkzeug/3.1.3/json").mock(
+            return_value=httpx.Response(200, json={"info": {"requires_dist": ["MarkupSafe>=2.1.1"]}})
+        )
+        mock.get("https://pypi.org/pypi/MarkupSafe/json").mock(
+            return_value=httpx.Response(200, json={"releases": {"3.0.2": [{"yanked": False}]}})
+        )
+        mock.get("https://pypi.org/pypi/MarkupSafe/3.0.2/json").mock(
+            return_value=httpx.Response(200, json={"info": {"requires_dist": []}})
+        )
+
+        async with httpx.AsyncClient() as client:
+            trans = await resolve_transitive_dependencies(
+                client,
+                [PackageTarget(name="flask", version="2.2.2", ecosystem="pypi")],
+                max_depth=3,
+            )
+            by_name = {p.name: p for p in trans}
+            assert "Werkzeug" in by_name
+            assert by_name["Werkzeug"].version == "3.1.3"
+            assert "MarkupSafe" in by_name
+            assert by_name["MarkupSafe"].version == "3.0.2"

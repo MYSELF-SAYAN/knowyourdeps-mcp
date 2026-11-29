@@ -18,6 +18,7 @@ from knowyourdeps.co_solver import generate_upgrade_plan
 from knowyourdeps.fix_guidance import generate_fix_guidance
 from knowyourdeps.graph import build_dependency_graph
 from knowyourdeps.http_client import get_http_client
+from knowyourdeps.install_preview import preview_package_install as run_preview_install
 from knowyourdeps.models import (
     AlternativePackage,
     DependencyOriginsInput,
@@ -28,6 +29,7 @@ from knowyourdeps.models import (
     GenerateOverridesInput,
     GenerateRemediationMermaidInput,
     GenerateVulnerabilityMermaidInput,
+    InstallPreviewResult,
     JsonContent,
     MermaidDiagramOutput,
     OverrideResolutionsResult,
@@ -37,6 +39,7 @@ from knowyourdeps.models import (
     ParsePackageJsonInput,
     ParseRequirementsInput,
     ParseResult,
+    PreviewInstallInput,
     ReportCsvInput,
     ReportMdInput,
     ReportOutput,
@@ -727,6 +730,66 @@ def generate_remediation_mermaid(
             )
         )
     )
+
+
+# ---------------------------------------------------------------------------
+# Tool 18: preview_package_install
+# ---------------------------------------------------------------------------
+@mcp.tool()
+async def preview_package_install(
+    package_name: str,
+    target_version: str | None = None,
+    ecosystem: Literal["npm", "pypi"] = "npm",
+    installed_packages: list[PackageTarget] | None = None,
+    lockfile_content: JsonContent | list[str] | None = None,
+    manifest_content: JsonContent | list[str] | None = None,
+    extras: list[str] | None = None,
+    python_version: str | None = None,
+    platform: str | None = None,
+    max_depth: int = 5,
+    scan_cves: bool = True,
+    include_mermaid: bool = True,
+) -> InstallPreviewResult:
+    """Dry-run installing a package: predicts full recursive sub-dependencies (`A -> B -> C -> D`),
+    conflicts/upgrades/nested duplicates against your current lockfile or manifest, marker skips,
+    predicted OSV CVEs, and a Mermaid dependency tree before running `npm install` or `pip install`.
+
+    Args:
+        package_name: Candidate package to install (e.g. 'express', 'fastapi', 'lodash').
+        target_version: Desired version or range (e.g. '5.0.0', '^4.21.0', '>=0.115'); defaults to latest compatible stable.
+        ecosystem: 'npm' or 'pypi'.
+        installed_packages: Optional list of currently installed packages.
+        lockfile_content: Optional package-lock.json / yarn.lock / pnpm-lock.yaml / uv.lock / poetry.lock content.
+        manifest_content: Optional package.json / requirements.txt / pyproject.toml content.
+        extras: Optional Python extras (e.g. ['standard']).
+        python_version: Target Python version for PEP 508 environment markers (e.g. '3.12').
+        platform: Target sys_platform for PEP 508 markers (e.g. 'linux', 'win32', 'darwin').
+        max_depth: Recursive transitive traversal depth (1-10, default 5).
+        scan_cves: Whether to batch-check predicted packages against OSV vulnerabilities (default True).
+        include_mermaid: Whether to include a sanitized Mermaid dry-run diagram (default True).
+    """
+
+    async def _run() -> InstallPreviewResult:
+        client = get_http_client()
+        return await run_preview_install(
+            client,
+            PreviewInstallInput(
+                package_name=package_name,
+                target_version=target_version,
+                ecosystem=ecosystem,
+                installed_packages=installed_packages,
+                lockfile_content=lockfile_content,
+                manifest_content=manifest_content,
+                extras=list(extras or []),
+                python_version=python_version,
+                platform=platform,
+                max_depth=max_depth,
+                scan_cves=scan_cves,
+                include_mermaid=include_mermaid,
+            ),
+        )
+
+    return await _run_tool_async(_run)
 
 
 def build_dual_http_app(host: str = "0.0.0.0") -> Starlette:

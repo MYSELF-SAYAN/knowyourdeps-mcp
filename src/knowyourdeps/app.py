@@ -12,6 +12,7 @@ from knowyourdeps.config import settings
 from knowyourdeps.fix_guidance import generate_fix_guidance
 from knowyourdeps.graph import build_dependency_graph
 from knowyourdeps.http_client import close_http_client, get_http_client
+from knowyourdeps.install_preview import preview_package_install
 from knowyourdeps.models import (
     AlternativePackage,
     DependencyOriginsInput,
@@ -21,6 +22,7 @@ from knowyourdeps.models import (
     GenerateOverridesInput,
     GenerateRemediationMermaidInput,
     GenerateVulnerabilityMermaidInput,
+    InstallPreviewResult,
     MermaidDiagramOutput,
     OverrideResolutionsResult,
     PackageTarget,
@@ -29,6 +31,7 @@ from knowyourdeps.models import (
     ParsePackageJsonInput,
     ParseRequirementsInput,
     ParseResult,
+    PreviewInstallInput,
     ReportCsvInput,
     ReportMdInput,
     ReportOutput,
@@ -317,6 +320,16 @@ async def api_visualize_remediation(
 ):
     """Render a sanitized Mermaid flowchart outlining ordered remediation steps."""
     return generate_remediation_mermaid(payload)
+
+
+@app.post("/api/preview/install", response_model=InstallPreviewResult, tags=["Remediation"])
+async def api_preview_install(
+    payload: PreviewInstallInput,
+    _auth: Annotated[str | None, Depends(verify_api_key)] = None,
+):
+    """Dry-run installing a package and predict full transitive dependencies, conflicts, and CVEs."""
+    client = get_http_client()
+    return await preview_package_install(client, payload)
 
 
 def start():

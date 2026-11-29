@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass, field
 from functools import cmp_to_key
 
-from packaging.markers import Marker
+from packaging.markers import Marker, default_environment
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
@@ -422,10 +422,42 @@ def intersect_pep440_ranges(specifier_strings: list[str]) -> SpecifierSet | None
     return combined
 
 
-def parse_pep508_dependency(req_str: str, active_extras: set[str] | None = None) -> tuple[str, str, bool] | None:
+def build_marker_environment(
+    *,
+    python_version: str | None = None,
+    sys_platform: str | None = None,
+) -> dict[str, str]:
+    """Construct a PEP 508 marker evaluation environment, overlaying explicit Python/OS overrides."""
+    env = {str(k): str(v) for k, v in default_environment().items()}
+    if python_version:
+        clean_py = python_version.strip()
+        env["python_version"] = ".".join(clean_py.split(".")[:2])
+        env["python_full_version"] = clean_py
+    if sys_platform:
+        plat = sys_platform.strip().lower()
+        env["sys_platform"] = plat
+        if plat.startswith("win"):
+            env["os_name"] = "nt"
+            env["platform_system"] = "Windows"
+        elif plat == "darwin":
+            env["os_name"] = "posix"
+            env["platform_system"] = "Darwin"
+        elif plat.startswith("linux"):
+            env["os_name"] = "posix"
+            env["platform_system"] = "Linux"
+    return env
+
+
+def parse_pep508_dependency(
+    req_str: str,
+    active_extras: set[str] | None = None,
+    *,
+    marker_env: dict[str, str] | None = None,
+) -> tuple[str, str, bool] | None:
     """Parse a PyPI requires_dist entry into (name, specifier, is_optional_extra).
 
-    Returns None if unparseable or gated behind an inactive 'extra == ...' marker.
+    Evaluates full PEP 508 environment markers (extras, python_version, sys_platform, os_name)
+    and returns None when unparseable or gated off by the target environment / extras.
     """
     try:
         req = Requirement(req_str)
@@ -435,6 +467,7 @@ def parse_pep508_dependency(req_str: str, active_extras: set[str] | None = None)
     is_optional = False
     if req.marker:
         marker_str = str(req.marker)
+        env = dict(marker_env) if marker_env is not None else build_marker_environment()
         if "extra" in marker_str:
             is_optional = True
             if not active_extras:
@@ -442,15 +475,32 @@ def parse_pep508_dependency(req_str: str, active_extras: set[str] | None = None)
             matched = False
             for ext in active_extras:
                 try:
-                    matched = Marker(marker_str).evaluate({"extra": ext})
+                    matched = Marker(marker_str).evaluate({**env, "extra": ext})
                 except ValueError:
                     matched = False
                 if matched:
                     break
             if not matched:
                 return None
+        else:
+            # Evaluate non-extra environment markers (python_version, sys_platform, os_name, etc.)
+            try:
+                if not Marker(marker_str).evaluate(env):
+                    return None
+            except ValueError:
+                pass
 
     return req.name, (str(req.specifier) or "*"), is_optional
+
+
+def ranges_are_compatible(constraints: list[str], ecosystem: Ecosystem) -> bool:
+    """Return True if all `constraints` have a non-empty mathematical intersection."""
+    clean = [c.strip() for c in constraints if c and c.strip() and c.strip() not in _WILDCARDS]
+    if not clean:
+        return True
+    if ecosystem == "npm":
+        return intersect_npm_ranges(clean) is not None
+    return intersect_pep440_ranges(clean) is not None
 
 
 # ---------------------------------------------------------------------------

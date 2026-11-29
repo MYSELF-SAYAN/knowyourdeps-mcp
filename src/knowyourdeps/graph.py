@@ -8,13 +8,13 @@ from typing import Any
 import httpx
 
 from knowyourdeps.config import settings
-from knowyourdeps.constraints import parse_pep508_dependency
+from knowyourdeps.constraints import highest_satisfying, parse_pep508_dependency
 from knowyourdeps.models import Ecosystem, PackageTarget, ParseManifestInput
 from knowyourdeps.parsers.common import normalize_npm_spec, resolve_json_object, resolve_text_content
 from knowyourdeps.parsers.extra import parse_manifest
 from knowyourdeps.providers.deps_dev import query_deps_dev_dependencies
-from knowyourdeps.providers.npm import get_npm_version_metadata
-from knowyourdeps.providers.pypi import get_pypi_version_metadata
+from knowyourdeps.providers.npm import get_npm_version_metadata, get_npm_versions
+from knowyourdeps.providers.pypi import get_pypi_version_metadata, get_pypi_versions
 
 ROOT_NODE = "__root__"
 
@@ -85,6 +85,14 @@ class DependencyGraph:
             group=group,
             extras=list(extras or []),
         )
+        # Re-link any pre-existing edges targeting this newly instantiated node
+        for e in self.root_edges:
+            if canonical_pkg_key(e.dependency, e.ecosystem) == key and e not in node.edges_in:
+                node.edges_in.append(e)
+        for other in self.nodes.values():
+            for e in other.edges_out:
+                if canonical_pkg_key(e.dependency, e.ecosystem) == key and e not in node.edges_in:
+                    node.edges_in.append(e)
         self.nodes[key] = node
         return node
 
@@ -378,7 +386,11 @@ class DependencyGraph:
 # ---------------------------------------------------------------------------
 # Metadata & Lockfile Edge Extractors
 # ---------------------------------------------------------------------------
-def _extract_npm_edges_from_info(info: dict[str, Any]) -> list[tuple[str, str, str]]:
+def _extract_npm_edges_from_info(
+    info: dict[str, Any],
+    *,
+    include_optional_peers: bool = False,
+) -> list[tuple[str, str, str]]:
     """Extract (dependency_name, constraint, dep_type) triples from an npm package metadata dict."""
     edges: list[tuple[str, str, str]] = []
     peer_meta = info.get("peerDependenciesMeta") or {}
@@ -390,15 +402,38 @@ def _extract_npm_edges_from_info(info: dict[str, Any]) -> list[tuple[str, str, s
         for raw_name, raw_spec in dep_map.items():
             if not isinstance(raw_spec, str):
                 continue
+            actual_type = dep_type
             if dep_type == "peerDependencies" and isinstance(peer_meta, dict):
                 meta_entry = peer_meta.get(raw_name)
                 if isinstance(meta_entry, dict) and meta_entry.get("optional") is True:
-                    continue
+                    if not include_optional_peers:
+                        continue
+                    actual_type = "optionalPeerDependencies"
             resolved_name, clean_spec, _, warning = normalize_npm_spec(raw_name, raw_spec)
             if warning:
                 continue
-            edges.append((resolved_name, clean_spec, dep_type))
+            edges.append((resolved_name, clean_spec, actual_type))
     return edges
+
+
+async def resolve_best_matching_version(
+    client: httpx.AsyncClient,
+    pkg_name: str,
+    constraints: list[str],
+    ecosystem: Ecosystem,
+) -> str | None:
+    """Resolve the highest published stable release matching all `constraints` from registry metadata."""
+    try:
+        versions = (
+            await get_npm_versions(client, pkg_name)
+            if ecosystem == "npm"
+            else await get_pypi_versions(client, pkg_name)
+        )
+    except Exception:
+        versions = []
+    if not versions:
+        return None
+    return highest_satisfying(versions, constraints or ["*"], ecosystem)
 
 
 async def fetch_version_dependencies(
@@ -408,6 +443,8 @@ async def fetch_version_dependencies(
     ecosystem: Ecosystem,
     *,
     extras: list[str] | None = None,
+    marker_env: dict[str, str] | None = None,
+    include_optional_peers: bool = False,
 ) -> list[tuple[str, str, str]]:
     """Fetch outgoing dependency constraints for a specific package@version from registries or deps.dev."""
     if not version or version == "latest":
@@ -416,7 +453,7 @@ async def fetch_version_dependencies(
     if ecosystem == "npm":
         ver_meta = await get_npm_version_metadata(client, pkg_name, version)
         if isinstance(ver_meta, dict):
-            return _extract_npm_edges_from_info(ver_meta)
+            return _extract_npm_edges_from_info(ver_meta, include_optional_peers=include_optional_peers)
     else:
         ver_meta = await get_pypi_version_metadata(client, pkg_name, version)
         if isinstance(ver_meta, dict):
@@ -426,7 +463,7 @@ async def fetch_version_dependencies(
             for req_str in requires:
                 if not isinstance(req_str, str):
                     continue
-                parsed = parse_pep508_dependency(req_str, active_extras=active_extras)
+                parsed = parse_pep508_dependency(req_str, active_extras=active_extras, marker_env=marker_env)
                 if parsed:
                     dep_name, spec, is_opt = parsed
                     edges.append((dep_name, spec, "optionalDependencies" if is_opt else "dependencies"))
@@ -585,18 +622,32 @@ def _ingest_toml_lockfile_edges(graph: DependencyGraph, raw_text: str) -> None:
                 node.registry_populated = True
 
 
+def _fallback_version_floor(spec_text: str) -> str:
+    match = re.search(r"(\d+(?:\.\d+)+[0-9A-Za-z.-]*)", spec_text or "")
+    return match.group(1) if match else "latest"
+
+
 async def populate_graph_from_registry(
     client: httpx.AsyncClient,
     graph: DependencyGraph,
     *,
     only_missing: bool = True,
+    recursive: bool = False,
+    max_depth: int = 5,
+    max_nodes: int = 120,
+    marker_env: dict[str, str] | None = None,
+    include_optional_peers: bool = False,
 ) -> None:
-    """Populate outgoing dependency constraint edges for nodes in `graph` concurrently."""
+    """Populate outgoing dependency constraint edges for nodes in `graph` concurrently.
+
+    When `recursive=True`, performs bounded BFS expansion (`A -> B -> C -> D`) instantiating unseen
+    transitive nodes up to `max_depth` / `max_nodes` using registry highest-satisfying version resolution.
+    """
     semaphore = asyncio.Semaphore(settings.max_concurrent_requests)
 
-    async def _fill(node: DepNode) -> None:
+    async def _fill(node: DepNode) -> list[tuple[str, str, str]]:
         if only_missing and (node.registry_populated or node.edges_out):
-            return
+            return []
         async with semaphore:
             deps = await fetch_version_dependencies(
                 client,
@@ -604,12 +655,51 @@ async def populate_graph_from_registry(
                 node.installed_version,
                 node.ecosystem,
                 extras=node.extras,
+                marker_env=marker_env,
+                include_optional_peers=include_optional_peers,
             )
             for dep_name, constraint, dep_type in deps:
                 graph.add_edge(node.name, dep_name, constraint, dep_type, node.ecosystem)
             node.registry_populated = True
+            return deps
 
-    await asyncio.gather(*(_fill(n) for n in list(graph.nodes.values())))
+    frontier: list[DepNode] = list(graph.nodes.values())
+    depth = 0
+    while frontier:
+        batch_results = await asyncio.gather(*(_fill(n) for n in frontier))
+        if not recursive or depth >= max_depth or len(graph.nodes) >= max_nodes:
+            break
+
+        next_frontier_keys: list[tuple[str, Ecosystem]] = []
+        seen_batch: set[str] = set()
+        for src_node, deps in zip(frontier, batch_results, strict=False):
+            for dep_name, constraint, dep_type in deps:
+                if dep_type == "optionalPeerDependencies":
+                    continue
+                dep_key = canonical_pkg_key(dep_name, src_node.ecosystem)
+                if dep_key in graph.nodes or dep_key in seen_batch:
+                    continue
+                if len(graph.nodes) + len(seen_batch) >= max_nodes:
+                    break
+                seen_batch.add(dep_key)
+                next_frontier_keys.append((dep_name, src_node.ecosystem))
+
+        if not next_frontier_keys:
+            break
+
+        async def _instantiate(d_name: str, eco: Ecosystem) -> DepNode | None:
+            async with semaphore:
+                incoming_specs = [e.constraint for e in graph.consumers_of(d_name, eco, include_root=False)]
+                resolved_ver = await resolve_best_matching_version(client, d_name, incoming_specs, eco)
+                if not resolved_ver and incoming_specs:
+                    resolved_ver = _fallback_version_floor(incoming_specs[0])
+                if not resolved_ver:
+                    resolved_ver = "latest"
+                return graph.add_node(d_name, resolved_ver, eco, group="transitive-dependency")
+
+        created = await asyncio.gather(*(_instantiate(dn, eco) for dn, eco in next_frontier_keys))
+        frontier = [c for c in created if c is not None and not c.registry_populated]
+        depth += 1
 
 
 async def build_dependency_graph(
@@ -619,6 +709,9 @@ async def build_dependency_graph(
     manifest_content: str | dict[str, Any] | list[str] | None = None,
     client: httpx.AsyncClient | None = None,
     populate_from_registry: bool = True,
+    recursive: bool = False,
+    max_depth: int = 5,
+    marker_env: dict[str, str] | None = None,
 ) -> DependencyGraph:
     """Construct a DependencyGraph from targets, lockfiles, manifests, and registry metadata."""
     graph = DependencyGraph()
@@ -663,6 +756,13 @@ async def build_dependency_graph(
                 graph.add_node(d.name, "", d.ecosystem, group=d.group, extras=d.extras)
 
     if client is not None and populate_from_registry and graph.nodes:
-        await populate_graph_from_registry(client, graph, only_missing=True)
+        await populate_graph_from_registry(
+            client,
+            graph,
+            only_missing=True,
+            recursive=recursive,
+            max_depth=max_depth,
+            marker_env=marker_env,
+        )
 
     return graph

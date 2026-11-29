@@ -503,12 +503,136 @@ class GenerateRemediationMermaidInput(BaseModel):
 
 
 class MermaidDiagramOutput(BaseModel):
-    diagram_type: Literal["vulnerability_tree", "remediation_flow"]
+    diagram_type: Literal["vulnerability_tree", "remediation_flow", "install_preview"]
     raw_mermaid: str
     mermaid_block: str
     nodes_rendered: int = 0
     truncated_count: int = 0
     steps_count: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Pre-Install Dependency Prediction & Dry-Run Impact Analysis (Tool 18)
+# ---------------------------------------------------------------------------
+InstallPlacement = Literal[
+    "target",
+    "new_hoisted",
+    "new_shared",
+    "reused_existing",
+    "upgraded_existing",
+    "nested_duplicate",
+    "peer_auto_install",
+    "peer_conflict",
+    "resolution_conflict",
+]
+
+
+class PreviewInstallInput(BaseModel):
+    package_name: str = Field(..., description="Candidate package name to install")
+    target_version: str | None = Field(
+        None,
+        description="Desired version or constraint range (e.g. '5.0.0', '^4.21.0', '>=2.0'); defaults to latest compatible stable",
+    )
+    ecosystem: Ecosystem = Field("npm", description="Target package ecosystem: 'npm' or 'pypi'")
+    installed_packages: list[PackageTarget] | None = Field(
+        None, description="Optional list of currently installed packages in the project"
+    )
+    lockfile_content: JsonContent | list[str] | None = Field(
+        None,
+        description="Optional lockfile content (package-lock.json, yarn.lock, pnpm-lock.yaml, uv.lock, poetry.lock)",
+    )
+    manifest_content: JsonContent | list[str] | None = Field(
+        None,
+        description="Optional manifest content (package.json, requirements.txt, pyproject.toml)",
+    )
+    extras: list[str] = Field(
+        default_factory=list,
+        description="Optional Python extras to include (e.g. ['standard', 'async'])",
+    )
+    python_version: str | None = Field(
+        None,
+        description="Optional target Python version for PEP 508 marker evaluation (e.g. '3.12')",
+    )
+    platform: str | None = Field(
+        None,
+        description="Optional target sys_platform for PEP 508 markers (e.g. 'linux', 'win32', 'darwin')",
+    )
+    max_depth: int = Field(5, ge=1, le=10, description="Maximum recursive dependency depth to resolve (1-10)")
+    scan_cves: bool = Field(True, description="Whether to check predicted new/updated packages for OSV CVEs")
+    include_mermaid: bool = Field(True, description="Whether to generate a Mermaid flowchart of predicted installs")
+
+
+class PredictedDependencyNode(BaseModel):
+    name: str
+    resolved_version: str | None = None
+    constraint: str = "*"
+    depth: int = 0
+    ecosystem: Ecosystem = "npm"
+    dep_type: str = "dependencies"
+    placement: InstallPlacement = "new_shared"
+    pulled_by: list[str] = Field(default_factory=list)
+    conflicts_with: list[str] = Field(default_factory=list)
+    cve_count: int = 0
+    cve_ids: list[str] = Field(default_factory=list)
+    notes: str = ""
+
+
+class ExistingPackageImpact(BaseModel):
+    package: str
+    installed_version: str
+    new_version: str | None = None
+    ecosystem: Ecosystem = "npm"
+    impact_type: Literal["reused", "upgraded", "nested_duplicate", "peer_conflict", "version_conflict"]
+    reason: str
+
+
+class InstallConflict(BaseModel):
+    package: str
+    ecosystem: Ecosystem = "npm"
+    conflict_type: Literal[
+        "peer_dependency_mismatch",
+        "pypi_resolution_conflict",
+        "npm_nested_duplication",
+        "manifest_pin_conflict",
+        "engine_mismatch",
+    ]
+    required_by_new: str
+    constraint_new: str
+    conflicting_existing: str
+    constraint_existing: str
+    explanation: str
+    resolution_hint: str
+    blocking: bool = True
+
+
+class InstallPreviewResult(BaseModel):
+    package: str
+    requested_spec: str
+    resolved_version: str | None = None
+    ecosystem: Ecosystem = "npm"
+    already_installed_version: str | None = None
+    install_verdict: Literal[
+        "SAFE_TO_INSTALL",
+        "CAUTION_UPDATES_OR_DUPLICATES",
+        "RISKY_CVES_DETECTED",
+        "CONFLICT_BLOCKED",
+    ] = "SAFE_TO_INSTALL"
+    summary: str = ""
+    total_new_packages: int = 0
+    total_reused_packages: int = 0
+    total_upgraded_packages: int = 0
+    total_nested_duplicates: int = 0
+    total_conflicts: int = 0
+    total_predicted_cves: int = 0
+    max_depth_reached: int = 0
+    truncated_count: int = 0
+    predicted_dependencies: list[PredictedDependencyNode] = Field(default_factory=list)
+    existing_impact: list[ExistingPackageImpact] = Field(default_factory=list)
+    conflicts: list[InstallConflict] = Field(default_factory=list)
+    skipped_by_markers_or_optional: list[str] = Field(default_factory=list)
+    dependency_chains: list[str] = Field(default_factory=list)
+    mermaid_diagram: MermaidDiagramOutput | None = None
+    warnings: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

@@ -373,3 +373,110 @@ def generate_remediation_mermaid(input_data: GenerateRemediationMermaidInput) ->
         nodes_rendered=len(chain_nodes),
         steps_count=step_num - 1,
     )
+
+
+def generate_install_preview_mermaid(
+    target_pkg: str,
+    resolved_version: str,
+    ecosystem: str,
+    nodes: list,
+    edge_pairs: list[tuple[str, str]],
+    *,
+    max_nodes: int = 30,
+) -> MermaidDiagramOutput:
+    """Render a sanitized `flowchart LR` showing the multi-hop install tree, placements, conflicts, and CVEs."""
+    lines: list[str] = ["flowchart LR"]
+    lines.append('  app_root(["Your Project"]):::rootApp')
+
+    style_map = {
+        "target": "targetPkg",
+        "reused_existing": "reusedPkg",
+        "upgraded_existing": "warnPkg",
+        "nested_duplicate": "warnPkg",
+        "peer_conflict": "conflictPkg",
+        "resolution_conflict": "conflictPkg",
+    }
+
+    sorted_nodes = sorted(
+        nodes,
+        key=lambda n: (
+            n.depth,
+            0 if n.conflicts_with else (1 if n.cve_count > 0 else 2),
+            n.name.lower(),
+        ),
+    )
+
+    kept = sorted_nodes[: max(2, max_nodes - 1)]
+    truncated = max(0, len(sorted_nodes) - len(kept))
+    kept_keys = {(n.ecosystem, n.name.lower()) for n in kept}
+
+    node_id_map: dict[tuple[str, str], str] = {}
+    for n in kept:
+        k = (n.ecosystem, n.name.lower())
+        nid = sanitize_mermaid_id(f"prev_{n.ecosystem}_{n.name}")
+        node_id_map[k] = nid
+        ver_lbl = n.resolved_version or n.constraint
+        tags: list[str] = []
+        if n.placement == "reused_existing":
+            tags.append("reused")
+        elif n.placement == "upgraded_existing":
+            tags.append("upgraded")
+        elif n.placement == "nested_duplicate":
+            tags.append("nested copy")
+        elif n.placement in ("peer_conflict", "resolution_conflict"):
+            tags.append("CONFLICT")
+        elif n.placement == "peer_auto_install":
+            tags.append("peer")
+        if n.cve_count > 0:
+            tags.append(f"{n.cve_count} CVE{'s' if n.cve_count != 1 else ''}")
+
+        suffix = f" [{', '.join(tags)}]" if tags else ""
+        lbl = sanitize_mermaid_label(f"{n.name}@{ver_lbl}{suffix}")
+        if n.conflicts_with:
+            cls = "conflictPkg"
+        elif n.cve_count > 0:
+            cls = "cvePkg"
+        else:
+            cls = style_map.get(n.placement, "newPkg")
+        lines.append(f'  {nid}["{lbl}"]:::{cls}')
+
+    root_k = (ecosystem, target_pkg.lower())
+    if root_k in node_id_map:
+        lines.append(f"  app_root --> {node_id_map[root_k]}")
+
+    emitted_edges: set[tuple[str, str]] = set()
+    for src_name, dst_name in edge_pairs:
+        sk = (ecosystem, src_name.lower())
+        dk = (ecosystem, dst_name.lower())
+        if sk in kept_keys and dk in kept_keys:
+            pair = (node_id_map[sk], node_id_map[dk])
+            if pair not in emitted_edges and pair[0] != pair[1]:
+                emitted_edges.add(pair)
+                lines.append(f"  {pair[0]} --> {pair[1]}")
+
+    if truncated > 0:
+        trunc_lbl = sanitize_mermaid_label(f"+{truncated} deeper dependencies omitted")
+        lines.append(f'  prev_more["{trunc_lbl}"]:::newPkg')
+        if root_k in node_id_map:
+            lines.append(f"  {node_id_map[root_k]} -.-> prev_more")
+
+    lines.extend(
+        [
+            "  classDef rootApp fill:#1e293b,stroke:#475569,color:#f8fafc",
+            "  classDef targetPkg fill:#2563eb,stroke:#1d4ed8,color:#ffffff",
+            "  classDef newPkg fill:#dcfce7,stroke:#15803d,color:#14532d",
+            "  classDef reusedPkg fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e",
+            "  classDef warnPkg fill:#ffedd5,stroke:#c2410c,color:#7c2d12",
+            "  classDef cvePkg fill:#fee2e2,stroke:#b91c1c,color:#7f1d1d",
+            "  classDef conflictPkg fill:#fecaca,stroke:#991b1b,color:#450a0a",
+        ]
+    )
+
+    raw_mermaid = "\n".join(lines)
+    return MermaidDiagramOutput(
+        diagram_type="install_preview",
+        raw_mermaid=raw_mermaid,
+        mermaid_block=f"```mermaid\n{raw_mermaid}\n```",
+        nodes_rendered=len(kept) + 1 + (1 if truncated > 0 else 0),
+        truncated_count=truncated,
+    )

@@ -128,3 +128,37 @@ async def test_build_graph_populates_pypi_edges_from_registry():
             assert "<1.27" in cons[0].constraint
             # Inactive extra PySocks was NOT injected as mandatory edge
             assert graph.dependencies_of("requests", "pypi")[0].dependency == "urllib3"
+
+
+@pytest.mark.asyncio
+async def test_populate_graph_recursive_multi_hop_instantiates_unseen_nodes():
+    """populate_graph_from_registry(recursive=True) expands A -> B -> C creating unseen transitive DepNodes."""
+    with respx.mock() as mock:
+        mock.get("https://registry.npmjs.org/pkg-a/1.0.0").mock(
+            return_value=httpx.Response(200, json={"dependencies": {"pkg-b": "^2.0.0"}})
+        )
+        mock.get("https://registry.npmjs.org/pkg-b").mock(
+            return_value=httpx.Response(200, json={"versions": {"2.0.0": {}, "2.1.0": {}}})
+        )
+        mock.get("https://registry.npmjs.org/pkg-b/2.1.0").mock(
+            return_value=httpx.Response(200, json={"dependencies": {"pkg-c": "^0.5.0"}})
+        )
+        mock.get("https://registry.npmjs.org/pkg-c").mock(
+            return_value=httpx.Response(200, json={"versions": {"0.5.4": {}}})
+        )
+        mock.get("https://registry.npmjs.org/pkg-c/0.5.4").mock(
+            return_value=httpx.Response(200, json={"dependencies": {}})
+        )
+
+        async with httpx.AsyncClient() as client:
+            graph = await build_dependency_graph(
+                packages=[PackageTarget(name="pkg-a", version="1.0.0", ecosystem="npm")],
+                client=client,
+                populate_from_registry=True,
+                recursive=True,
+                max_depth=4,
+            )
+            assert set(graph.nodes.keys()) == {"pkg-a", "pkg-b", "pkg-c"}
+            assert graph.get_node("pkg-b", "npm").installed_version == "2.1.0"
+            assert graph.get_node("pkg-c", "npm").installed_version == "0.5.4"
+            assert graph.consumers_of("pkg-c", "npm")[0].consumer == "pkg-b"
