@@ -813,6 +813,7 @@ async def generate_full_dependency_mermaid(
     show_edge_constraints: bool = True,
     max_depth: int = 6,
     max_nodes: int = 150,
+    output_path: str | None = None,
 ) -> MermaidDiagramOutput:
     """Generate a visually styled, universal Mermaid flowchart of ALL direct and transitive dependencies.
 
@@ -851,6 +852,7 @@ async def generate_full_dependency_mermaid(
                 show_edge_constraints=show_edge_constraints,
                 max_depth=max_depth,
                 max_nodes=max_nodes,
+                output_path=output_path,
             ),
             client=client,
         )

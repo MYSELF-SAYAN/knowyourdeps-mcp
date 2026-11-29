@@ -514,6 +514,7 @@ class MermaidDiagramOutput(BaseModel):
     mermaid_live_url: str | None = None
     direct_nodes_count: int = 0
     transitive_nodes_count: int = 0
+    file_path: str | None = None
 
 
 class FullDependencyMermaidInput(BaseModel):
@@ -554,6 +555,10 @@ class FullDependencyMermaidInput(BaseModel):
         ge=10,
         le=500,
         description="Maximum nodes to render before summarizing deeper leaves (10-500)",
+    )
+    output_path: str | None = Field(
+        None,
+        description="Optional file path (e.g. 'output/dependency-graph.mmd' or 'output/dependency-graph.md') to save the diagram",
     )
 
 

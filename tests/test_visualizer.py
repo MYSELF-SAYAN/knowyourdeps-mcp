@@ -442,3 +442,40 @@ async def test_full_dependency_mermaid_layer_grouping_and_cve_overlay():
     assert "Transitive" in out.raw_mermaid
     assert "1 CRITICAL" in out.raw_mermaid
     assert "vulnCrit" in out.raw_mermaid
+
+
+@pytest.mark.asyncio
+async def test_full_dependency_mermaid_writes_output_path(tmp_path):
+    lockfile = {
+        "name": "save-test",
+        "lockfileVersion": 3,
+        "packages": {
+            "": {"name": "save-test", "dependencies": {"express": "4.21.1"}},
+            "node_modules/express": {"version": "4.21.1"},
+        },
+    }
+    mmd_path = tmp_path / "output" / "dependency-graph.mmd"
+    out_mmd = await generate_full_dependency_mermaid(
+        FullDependencyMermaidInput(
+            lockfile_content=lockfile,
+            project_name="Save Test",
+            output_path=str(mmd_path),
+        )
+    )
+    assert out_mmd.file_path == str(mmd_path)
+    assert mmd_path.exists()
+    assert mmd_path.read_text(encoding="utf-8").strip() == out_mmd.raw_mermaid
+
+    md_path = tmp_path / "output" / "dependency-graph.md"
+    out_md = await generate_full_dependency_mermaid(
+        FullDependencyMermaidInput(
+            lockfile_content=lockfile,
+            project_name="Save Test",
+            output_path=str(md_path),
+        )
+    )
+    assert out_md.file_path == str(md_path)
+    md_text = md_path.read_text(encoding="utf-8")
+    assert "# Save Test Dependency Graph" in md_text
+    assert out_md.mermaid_block in md_text
+    assert out_md.mermaid_live_url in md_text

@@ -6,6 +6,7 @@ import json
 import re
 import zlib
 from collections import deque
+from pathlib import Path
 
 import httpx
 
@@ -797,19 +798,37 @@ async def generate_full_dependency_mermaid(
     )
 
     raw_mermaid = "\n".join(lines)
+    mermaid_block = f"```mermaid\n{raw_mermaid}\n```"
+    live_url = build_mermaid_live_url(raw_mermaid, theme=input_data.theme)
     direct_cnt = sum(1 for d in node_depth.values() if d == 1)
     trans_cnt = sum(1 for d in node_depth.values() if d > 1) + len(nested_nodes)
     total_nodes = 1 + len(kept_nodes) + len(nested_nodes) + (1 if truncated > 0 else 0)
 
+    written_path: str | None = None
+    if input_data.output_path:
+        out_p = Path(input_data.output_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        if out_p.suffix.lower() == ".md":
+            content = (
+                f"# {input_data.project_name} Dependency Graph\n\n"
+                f"{mermaid_block}\n\n"
+                f"[Open in Mermaid Live]({live_url})\n"
+            )
+        else:
+            content = raw_mermaid + "\n"
+        out_p.write_text(content, encoding="utf-8")
+        written_path = str(out_p)
+
     return MermaidDiagramOutput(
         diagram_type="full_dependency_graph",
         raw_mermaid=raw_mermaid,
-        mermaid_block=f"```mermaid\n{raw_mermaid}\n```",
+        mermaid_block=mermaid_block,
         nodes_rendered=total_nodes,
         truncated_count=truncated,
         edges_rendered=edges_rendered,
         max_depth_rendered=max_depth_rendered,
-        mermaid_live_url=build_mermaid_live_url(raw_mermaid, theme=input_data.theme),
+        mermaid_live_url=live_url,
         direct_nodes_count=direct_cnt,
         transitive_nodes_count=trans_cnt,
+        file_path=written_path,
     )
