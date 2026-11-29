@@ -138,6 +138,14 @@ class PackageScanResult(BaseModel):
     group: str = "dependencies"
     status: PackageStatus
     vulnerabilities: list[VulnerabilityRecord] = Field(default_factory=list)
+    is_direct: bool | None = Field(
+        None,
+        description="Whether declared directly by project manifest (None if unknown until origin analysis)",
+    )
+    parent_packages: list[str] = Field(
+        default_factory=list,
+        description="Direct root packages pulling this transitive dependency",
+    )
 
 
 class ScanInput(BaseModel):
@@ -279,6 +287,14 @@ class UpgradeStep(BaseModel):
     cves_remaining_count: int = 0
     simulation: SimulationResult | None = None
     alternatives: list[AlternativePackage] = Field(default_factory=list)
+    is_direct: bool | None = Field(
+        None,
+        description="Whether declared directly in the project manifest (True) or pulled transitively (False)",
+    )
+    parent_packages: list[str] = Field(
+        default_factory=list,
+        description="Direct root packages pulling this transitive package",
+    )
 
 
 class UnresolvablePackage(BaseModel):
@@ -288,6 +304,18 @@ class UnresolvablePackage(BaseModel):
     reason: str
     suggestion: str
     alternatives: list[AlternativePackage] = Field(default_factory=list)
+    is_direct: bool | None = Field(
+        None,
+        description="Whether declared directly in the project manifest (True) or pulled transitively (False)",
+    )
+    parent_packages: list[str] = Field(
+        default_factory=list,
+        description="Direct root packages that constrain or pull this package",
+    )
+    blocking_reason_summary: str = Field(
+        "",
+        description="Short plain-English blocker summary (max 1 line) for report tables and junior devs",
+    )
 
 
 class UpgradePlan(BaseModel):
@@ -328,6 +356,162 @@ class UpgradePlanInput(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Dependency Origins, Lockfile Overrides & Mermaid Visualizers (v2 Tools)
+# ---------------------------------------------------------------------------
+class DependencyOriginsInput(BaseModel):
+    scan_result: ScanResult | None = Field(
+        None,
+        description="Optional ScanResult whose packages should be traced back to root dependencies",
+    )
+    lockfile_content: JsonContent | list[str] | None = Field(
+        None,
+        description="Raw text, line list, or parsed JSON of package-lock.json, yarn.lock, pnpm-lock.yaml, uv.lock, or poetry.lock",
+    )
+    manifest_content: JsonContent | list[str] | None = Field(
+        None,
+        description="Raw text, line list, or parsed JSON of package.json, requirements.txt, or pyproject.toml",
+    )
+    vulnerable_only: bool = Field(
+        False,
+        description="If True and scan_result is provided, only return origin records for vulnerable packages",
+    )
+
+
+class PackageOriginInfo(BaseModel):
+    package: str
+    version: str = ""
+    ecosystem: Ecosystem = "npm"
+    is_direct: bool = False
+    is_dev: bool = False
+    dependency_group: Literal["direct", "dev", "transitive-dependency", "transitive-dev", "unknown"] = "unknown"
+    direct_parents: list[str] = Field(default_factory=list)
+    dependency_chains: list[str] = Field(default_factory=list)
+    resolved_via_parent: bool = False
+
+
+class DependencyOriginsResult(BaseModel):
+    total_analyzed: int = 0
+    direct_count: int = 0
+    transitive_count: int = 0
+    origins: list[PackageOriginInfo] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class GenerateOverridesInput(BaseModel):
+    scan_result: ScanResult
+    upgrade_plan: UpgradePlan | None = Field(
+        None,
+        description="Optional UpgradePlan identifying remaining pinned or unresolvable transitive packages",
+    )
+    dependency_origins: DependencyOriginsResult | None = Field(
+        None,
+        description="Optional precomputed DependencyOriginsResult from analyze_dependency_origins",
+    )
+    lockfile_content: JsonContent | list[str] | None = Field(
+        None,
+        description="Optional lockfile content to resolve parent chains",
+    )
+    manifest_content: JsonContent | list[str] | None = Field(
+        None,
+        description="Optional manifest content to distinguish direct vs transitive packages",
+    )
+
+
+class PackageOverrideItem(BaseModel):
+    package: str
+    ecosystem: Ecosystem = "npm"
+    current_version: str
+    target_version: str | None = None
+    is_direct: bool = False
+    parent_packages: list[str] = Field(default_factory=list)
+    override_mechanism: Literal[
+        "npm_overrides",
+        "yarn_resolutions",
+        "pnpm_overrides",
+        "pip_constraints",
+        "uv_constraints",
+        "manual_review",
+    ] = "npm_overrides"
+    caveat: str = ""
+
+
+class OverrideResolutionsResult(BaseModel):
+    ecosystem_targets: list[Ecosystem] = Field(default_factory=list)
+    items: list[PackageOverrideItem] = Field(default_factory=list)
+    npm_overrides: dict[str, str] = Field(default_factory=dict)
+    yarn_resolutions: dict[str, str] = Field(default_factory=dict)
+    pnpm_overrides: dict[str, str] = Field(default_factory=dict)
+    pypi_constraints: list[str] = Field(default_factory=list)
+    uv_constraint_dependencies: list[str] = Field(default_factory=list)
+    npm_snippet: str = ""
+    pypi_snippet: str = ""
+    caveats: list[str] = Field(default_factory=list)
+
+
+class GenerateVulnerabilityMermaidInput(BaseModel):
+    scan_result: ScanResult
+    upgrade_plan: UpgradePlan | None = Field(
+        None,
+        description="Optional UpgradePlan for annotating recommended safe target versions",
+    )
+    dependency_origins: DependencyOriginsResult | None = Field(
+        None,
+        description="Optional precomputed DependencyOriginsResult from analyze_dependency_origins",
+    )
+    lockfile_content: JsonContent | list[str] | None = Field(
+        None,
+        description="Optional lockfile content if dependency_origins was omitted",
+    )
+    manifest_content: JsonContent | list[str] | None = Field(
+        None,
+        description="Optional manifest content if dependency_origins was omitted",
+    )
+    include_clean_direct: bool = Field(
+        True,
+        description="Include clean direct dependencies in the visual supply-chain overview",
+    )
+    max_nodes: int = Field(
+        28,
+        ge=5,
+        le=80,
+        description="Maximum graph nodes before collapsing lower-severity leaves for readability",
+    )
+    direction: Literal["LR", "TD"] = Field(
+        "LR",
+        description="Mermaid flowchart direction ('LR' or 'TD')",
+    )
+
+
+class GenerateRemediationMermaidInput(BaseModel):
+    scan_result: ScanResult
+    upgrade_plan: UpgradePlan | None = Field(
+        None,
+        description="Simulated multi-package UpgradePlan returned by get_upgrade_plan",
+    )
+    dependency_origins: DependencyOriginsResult | None = Field(
+        None,
+        description="Optional precomputed DependencyOriginsResult from analyze_dependency_origins",
+    )
+    override_resolutions: OverrideResolutionsResult | None = Field(
+        None,
+        description="Optional OverrideResolutionsResult from generate_override_resolutions",
+    )
+    direction: Literal["TD", "LR"] = Field(
+        "TD",
+        description="Mermaid flowchart direction ('TD' or 'LR')",
+    )
+
+
+class MermaidDiagramOutput(BaseModel):
+    diagram_type: Literal["vulnerability_tree", "remediation_flow"]
+    raw_mermaid: str
+    mermaid_block: str
+    nodes_rendered: int = 0
+    truncated_count: int = 0
+    steps_count: int = 0
+
+
+# ---------------------------------------------------------------------------
 # Report Generation
 # ---------------------------------------------------------------------------
 class ReportMdInput(BaseModel):
@@ -343,6 +527,22 @@ class ReportMdInput(BaseModel):
     alternatives: dict[str, list[AlternativePackage]] | None = Field(
         None,
         description="Optional per-package AlternativePackage suggestions map",
+    )
+    dependency_origins: DependencyOriginsResult | None = Field(
+        None,
+        description="Optional DependencyOriginsResult from analyze_dependency_origins",
+    )
+    mermaid_diagram: MermaidDiagramOutput | str | None = Field(
+        None,
+        description="Optional MermaidDiagramOutput (or raw Mermaid string) from generate_vulnerability_mermaid",
+    )
+    lockfile_content: JsonContent | list[str] | None = Field(
+        None,
+        description="Optional lockfile content used as fallback if dependency_origins was omitted",
+    )
+    manifest_content: JsonContent | list[str] | None = Field(
+        None,
+        description="Optional manifest content used as fallback if dependency_origins was omitted",
     )
     output_path: str | None = Field(None, description="Optional path to write the markdown report")
     project_name: str = Field("Project", description="Project title for header")
@@ -367,6 +567,26 @@ class SuggestedChangesMdInput(BaseModel):
         None,
         description="Optional per-package AlternativePackage list map",
     )
+    dependency_origins: DependencyOriginsResult | None = Field(
+        None,
+        description="Optional DependencyOriginsResult from analyze_dependency_origins",
+    )
+    override_resolutions: OverrideResolutionsResult | None = Field(
+        None,
+        description="Optional OverrideResolutionsResult from generate_override_resolutions",
+    )
+    mermaid_diagram: MermaidDiagramOutput | str | None = Field(
+        None,
+        description="Optional MermaidDiagramOutput (or raw Mermaid string) from generate_remediation_mermaid",
+    )
+    lockfile_content: JsonContent | list[str] | None = Field(
+        None,
+        description="Optional lockfile content used as fallback if dependency_origins/overrides were omitted",
+    )
+    manifest_content: JsonContent | list[str] | None = Field(
+        None,
+        description="Optional manifest content used as fallback if dependency_origins/overrides were omitted",
+    )
     output_path: str | None = Field(None, description="Optional path to write output/suggested-changes.md")
     project_name: str = Field("Project", description="Project title for header")
     manifest_files: list[str] = Field(default_factory=list, description="Manifest/lockfile paths audited")
@@ -377,6 +597,10 @@ class ReportCsvInput(BaseModel):
     upgrade_plan: UpgradePlan | None = Field(
         None,
         description="Optional UpgradePlan to enrich CSV rows with recommended unified safe version and status",
+    )
+    dependency_origins: DependencyOriginsResult | None = Field(
+        None,
+        description="Optional DependencyOriginsResult from analyze_dependency_origins to tag direct vs transitive rows",
     )
     output_path: str | None = Field(None, description="Optional path to write the CSV report")
     include_clean_packages: bool = Field(

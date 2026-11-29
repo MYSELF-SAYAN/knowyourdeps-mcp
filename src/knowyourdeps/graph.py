@@ -249,6 +249,107 @@ class DependencyGraph:
 
         return order
 
+    def direct_keys(self) -> set[str]:
+        """Return canonical keys of packages directly declared by the project root (or orphan roots)."""
+        if self.root_edges:
+            return {canonical_pkg_key(e.dependency, e.ecosystem) for e in self.root_edges}
+        # Fallback when constructed purely from graph nodes without __root__ edges:
+        # nodes with zero incoming non-root consumer edges act as top-level roots.
+        return {
+            key
+            for key, node in self.nodes.items()
+            if not any(e.consumer != ROOT_NODE for e in node.edges_in)
+        }
+
+    def is_direct_dependency(self, pkg_name: str, ecosystem: Ecosystem | None = None) -> bool:
+        """Return True if `pkg_name` is a direct dependency (via __root__ edge or top-level fallback)."""
+        key = canonical_pkg_key(pkg_name, ecosystem) if ecosystem else pkg_name.strip().lower()
+        if self.root_edges:
+            return any(canonical_pkg_key(e.dependency, e.ecosystem) == key for e in self.root_edges)
+        node = self.get_node(pkg_name, ecosystem)
+        if not node:
+            return False
+        return not any(e.consumer != ROOT_NODE for e in node.edges_in)
+
+    def parent_chains_of(
+        self,
+        pkg_name: str,
+        ecosystem: Ecosystem | None = None,
+        *,
+        max_chains: int = 5,
+        max_depth: int = 8,
+    ) -> tuple[bool, list[str], list[str]]:
+        """Trace `pkg_name` back to direct dependencies.
+
+        Returns `(is_direct, sorted_direct_parents, formatted_chains)` where each chain looks like
+        `express@4.18.2 -> body-parser@1.20.1 -> qs@6.11.0`.
+        """
+        node = self.get_node(pkg_name, ecosystem)
+        if not node:
+            return False, [], []
+
+        eco = node.ecosystem
+        is_direct = self.is_direct_dependency(node.name, eco)
+        direct_root_set = self.direct_keys()
+
+        def _fmt(n_key: str) -> str:
+            n = self.nodes.get(n_key)
+            if not n:
+                return n_key
+            return f"{n.name}@{n.installed_version}" if n.installed_version else n.name
+
+        start_key = canonical_pkg_key(node.name, eco)
+        direct_parents: set[str] = set()
+        chains: list[str] = []
+
+        # Walk backward along consumer edges (child -> parent -> ... -> direct root)
+        queue: list[tuple[str, list[str]]] = [(start_key, [start_key])]
+        visited_states: set[tuple[str, str]] = set()
+
+        while queue and len(chains) < max_chains * 3:
+            curr_key, path = queue.pop(0)
+            if len(path) > max_depth:
+                continue
+            curr_node = self.nodes.get(curr_key)
+            if not curr_node:
+                continue
+
+            consumers = [e for e in curr_node.edges_in if e.consumer != ROOT_NODE]
+            if curr_key != start_key and curr_key in direct_root_set:
+                direct_parents.add(curr_node.name)
+                chain_str = " -> ".join(_fmt(k) for k in reversed(path))
+                if chain_str not in chains:
+                    chains.append(chain_str)
+                # Continue only if another non-root consumer also wraps it? Prefer stopping at direct parent cleanly.
+                continue
+
+            if not consumers and curr_key != start_key:
+                direct_parents.add(curr_node.name)
+                chain_str = " -> ".join(_fmt(k) for k in reversed(path))
+                if chain_str not in chains:
+                    chains.append(chain_str)
+                continue
+
+            for edge in consumers:
+                cons_key = canonical_pkg_key(edge.consumer, edge.ecosystem)
+                if cons_key in path:
+                    continue
+                sig = (cons_key, curr_key)
+                if sig in visited_states:
+                    continue
+                visited_states.add(sig)
+                queue.append((cons_key, [*path, cons_key]))
+
+        # Fallback: direct incoming consumers when no root edges reached
+        if not is_direct and not direct_parents:
+            for edge in node.edges_in:
+                if edge.consumer != ROOT_NODE:
+                    direct_parents.add(edge.consumer)
+                    cons_key = canonical_pkg_key(edge.consumer, edge.ecosystem)
+                    chains.append(f"{_fmt(cons_key)} -> {_fmt(start_key)}")
+
+        return is_direct, sorted(direct_parents), chains[:max_chains]
+
     def subgraph_affected_by(
         self, pkg_name: str, ecosystem: Ecosystem | None = None, *, max_depth: int = 20
     ) -> set[str]:
@@ -354,35 +455,64 @@ async def fetch_version_dependencies(
     return []
 
 
+def _has_nested_npm_copy(packages_map: dict[str, Any], consumer_path: str, dep_name: str) -> bool:
+    """Return True if `consumer_path` or a sub-ancestor provides a private nested node_modules copy of `dep_name`."""
+    prefix = consumer_path
+    while "node_modules/" in prefix:
+        nested_candidate = f"{prefix}/node_modules/{dep_name}"
+        if nested_candidate in packages_map:
+            return True
+        idx = prefix.rfind("/node_modules/")
+        if idx < 0:
+            break
+        prefix = prefix[:idx]
+    return False
+
+
 def _ingest_package_lock_edges(graph: DependencyGraph, lock_data: dict[str, Any]) -> None:
-    """Populate nodes and edges directly from parsed package-lock.json data."""
+    """Populate nodes and edges directly from parsed package-lock.json data, isolating nested copies."""
     packages_map = lock_data.get("packages")
     if isinstance(packages_map, dict):
-        for path_key, info in packages_map.items():
-            if not isinstance(info, dict):
-                continue
-            if path_key == "":
-                for dep_type in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
-                    dep_map = info.get(dep_type)
-                    if isinstance(dep_map, dict):
-                        for raw_name, raw_spec in dep_map.items():
-                            if isinstance(raw_spec, str):
-                                rname, rspec, _, warn = normalize_npm_spec(raw_name, raw_spec)
-                                if not warn:
-                                    graph.add_edge(ROOT_NODE, rname, rspec, dep_type, "npm")
-                continue
+        root_info = packages_map.get("")
+        if isinstance(root_info, dict):
+            for dep_type in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+                dep_map = root_info.get(dep_type)
+                if isinstance(dep_map, dict):
+                    for raw_name, raw_spec in dep_map.items():
+                        if isinstance(raw_spec, str):
+                            rname, rspec, _, warn = normalize_npm_spec(raw_name, raw_spec)
+                            if not warn:
+                                graph.add_edge(ROOT_NODE, rname, rspec, dep_type, "npm")
 
+        # Process top-level hoisted entries (depth == 1) before private nested copies (depth > 1)
+        ordered_entries: list[tuple[int, str, dict[str, Any]]] = []
+        for path_key, info in packages_map.items():
+            if not path_key or not isinstance(info, dict):
+                continue
             parts = path_key.split("node_modules/")
             if len(parts) < 2:
                 continue
+            ordered_entries.append((len(parts) - 1, path_key, info))
+        ordered_entries.sort(key=lambda item: item[0])
+
+        for depth, path_key, info in ordered_entries:
+            parts = path_key.split("node_modules/")
             version = info.get("version")
             if not isinstance(version, str) or not version:
                 continue
             raw_name = info.get("name")
             pkg_name = raw_name if isinstance(raw_name, str) and raw_name.strip() else parts[-1]
             is_dev = bool(info.get("dev", False) or info.get("devOptional", False))
+            key = canonical_pkg_key(pkg_name, "npm")
+
+            # Do not overwrite hoisted node versions or inject private nested constraints onto hoisted siblings
+            if depth > 1 and key in graph.nodes:
+                continue
+
             node = graph.add_node(pkg_name, version, "npm", group="devDependencies" if is_dev else "dependencies")
             for dep_name, constraint, dep_type in _extract_npm_edges_from_info(info):
+                if _has_nested_npm_copy(packages_map, path_key, dep_name):
+                    continue
                 graph.add_edge(node.name, dep_name, constraint, dep_type, "npm")
             if info.get("dependencies") is not None or info.get("peerDependencies") is not None:
                 node.registry_populated = True
@@ -396,7 +526,10 @@ def _ingest_package_lock_edges(graph: DependencyGraph, lock_data: dict[str, Any]
                 ver = info.get("version")
                 if isinstance(ver, str) and ver:
                     is_dev = bool(info.get("dev", False))
-                    node = graph.add_node(pkg_name, ver, "npm", group="devDependencies" if is_dev else "dependencies")
+                    group = "devDependencies" if is_dev else "dependencies"
+                    node = graph.add_node(pkg_name, ver, "npm", group=group)
+                    if consumer_name == ROOT_NODE:
+                        graph.add_edge(ROOT_NODE, pkg_name, ver, group, "npm")
                     reqs = info.get("requires")
                     if isinstance(reqs, dict):
                         for req_name, req_spec in reqs.items():
@@ -408,6 +541,48 @@ def _ingest_package_lock_edges(graph: DependencyGraph, lock_data: dict[str, Any]
                         _walk(nested, node.name)
 
         _walk(lock_data["dependencies"], ROOT_NODE)
+
+
+def _ingest_toml_lockfile_edges(graph: DependencyGraph, raw_text: str) -> None:
+    """Populate PyPI directed edges from uv.lock or poetry.lock [[package]] tables."""
+    try:
+        import tomllib
+
+        data = tomllib.loads(raw_text)
+    except Exception:
+        return
+
+    packages = data.get("package", [])
+    if not isinstance(packages, list):
+        return
+
+    for pkg in packages:
+        if not isinstance(pkg, dict):
+            continue
+        name = pkg.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        source = pkg.get("source")
+        is_root_workspace = isinstance(source, dict) and ("virtual" in source or "editable" in source)
+        consumer = ROOT_NODE if is_root_workspace else name
+
+        deps = pkg.get("dependencies")
+        if isinstance(deps, list):
+            for item in deps:
+                if isinstance(item, dict) and isinstance(item.get("name"), str):
+                    dep_name = item["name"]
+                    spec = str(item.get("specifier") or "*")
+                    graph.add_edge(consumer, dep_name, spec, "dependencies", "pypi")
+        elif isinstance(deps, dict):
+            for dep_name, raw_spec in deps.items():
+                if isinstance(dep_name, str):
+                    spec = str(raw_spec.get("version", "*")) if isinstance(raw_spec, dict) else str(raw_spec or "*")
+                    graph.add_edge(consumer, dep_name, spec, "dependencies", "pypi")
+
+        if not is_root_workspace:
+            node = graph.get_node(name, "pypi")
+            if node and deps is not None:
+                node.registry_populated = True
 
 
 async def populate_graph_from_registry(
@@ -475,6 +650,8 @@ async def build_dependency_graph(
                 for d in parsed_lock.dependencies:
                     if d.pinned_version:
                         graph.add_node(d.name, d.pinned_version, d.ecosystem, group=d.group, extras=d.extras)
+                if "[[package]]" in raw_text:
+                    _ingest_toml_lockfile_edges(graph, raw_text)
 
     if manifest_content is not None:
         parsed_manifest = parse_manifest(ParseManifestInput(content=manifest_content))

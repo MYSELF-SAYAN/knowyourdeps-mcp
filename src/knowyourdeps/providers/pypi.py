@@ -232,6 +232,8 @@ async def search_pypi_alternatives(
             alt_name = item["name"]
             seen.add(alt_name.lower())
             results.append(await _build_pypi_alt_entry(client, alt_name, item["reason"]))
+        if results:
+            return results[:limit]
 
     # Classifier-based fallback when curated entries don't fill `limit`
     if len(results) < limit:

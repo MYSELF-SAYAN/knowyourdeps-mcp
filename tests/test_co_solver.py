@@ -490,3 +490,257 @@ async def test_co_solver_pypi_multi_cve_attaches_simulation_and_consumers():
             assert step.simulation.is_safe is True
             assert any("requests@2.31.0" in c for c in step.consumers_checked)
             assert plan.combined_upgrade_command == "pip install --upgrade urllib3==1.26.19"
+
+
+@pytest.mark.asyncio
+async def test_co_solver_cross_checks_advisory_fixed_version_and_picks_higher_patch():
+    """Never pick 1.20.0 when scan advisory GHSA requires >= 1.21.0 even if OSV querybatch missed 1.20.0."""
+    with respx.mock() as mock:
+        mock.get("https://registry.npmjs.org/axios").mock(
+            return_value=httpx.Response(200, json={"versions": {"1.6.0": {}, "1.20.0": {}, "1.21.0": {}}})
+        )
+        mock.get("https://registry.npmjs.org/axios/1.21.0").mock(
+            return_value=httpx.Response(200, json={"dependencies": {}})
+        )
+        mock.post("https://api.osv.dev/v1/querybatch").mock(
+            side_effect=lambda req: httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"vulns": [{"id": "CVE-2024-39338"}]}
+                        if q["version"] == "1.6.0"
+                        else {"vulns": []}
+                        for q in json.loads(req.content)["queries"]
+                    ]
+                },
+            )
+        )
+
+        g = DependencyGraph()
+        g.add_node("axios", "1.6.0", "npm")
+        g.add_edge(ROOT_NODE, "axios", "^1.6.0", "dependencies", "npm")
+
+        scan = ScanResult(
+            scan_timestamp="2026-11-29T00:00:00Z",
+            total_packages_scanned=1,
+            total_vulnerabilities=2,
+            critical_count=1,
+            high_count=1,
+            medium_count=0,
+            low_count=0,
+            packages=[
+                PackageScanResult(
+                    name="axios",
+                    version="1.6.0",
+                    ecosystem="npm",
+                    status="vulnerable",
+                    vulnerabilities=[
+                        VulnerabilityRecord(
+                            id="CVE-2024-39338",
+                            cve_id="CVE-2024-39338",
+                            severity="HIGH",
+                            title="SSRF in axios",
+                            affected_range="< 1.7.4",
+                            fixed_version="1.7.4",
+                            affects_installed_version=True,
+                        ),
+                        VulnerabilityRecord(
+                            id="GHSA-r7r7-378m-mqq3",
+                            ghsa_id="GHSA-r7r7-378m-mqq3",
+                            severity="CRITICAL",
+                            title="Header smuggling in axios",
+                            affected_range="< 1.21.0",
+                            fixed_version="1.21.0",
+                            affects_installed_version=True,
+                        ),
+                    ],
+                )
+            ],
+            vulnerable_packages=["axios"],
+        )
+
+        async with httpx.AsyncClient() as client:
+            plan = await generate_upgrade_plan(client, scan, g, strategy="conservative")
+            assert plan.total_steps == 1
+            assert plan.steps[0].to_version == "1.21.0"
+            assert plan.steps[0].cves_remaining_count == 0
+            assert "GHSA-r7r7-378m-mqq3" in plan.steps[0].cves_fixed
+
+
+@pytest.mark.asyncio
+async def test_co_solver_express_sibling_cascade_and_nested_ms_isolation():
+    """Nested debug/node_modules/ms@2.0.0 and sibling serve-static/send edges must not falsely block express."""
+    from knowyourdeps.graph import build_dependency_graph
+
+    lock_json = {
+        "name": "test-deps",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "packages": {
+            "": {"name": "test-deps", "version": "1.0.0", "dependencies": {"express": "^4.18.2"}},
+            "node_modules/express": {
+                "version": "4.18.2",
+                "dependencies": {
+                    "send": "0.18.0",
+                    "serve-static": "1.15.0",
+                    "qs": "6.11.0",
+                },
+            },
+            "node_modules/send": {
+                "version": "0.18.0",
+                "dependencies": {"debug": "2.6.9", "ms": "2.1.3"},
+            },
+            "node_modules/serve-static": {
+                "version": "1.15.0",
+                "dependencies": {"send": "0.18.0"},
+            },
+            "node_modules/qs": {"version": "6.11.0", "dependencies": {}},
+            "node_modules/debug": {"version": "2.6.9", "dependencies": {"ms": "2.0.0"}},
+            "node_modules/debug/node_modules/ms": {"version": "2.0.0"},
+            "node_modules/ms": {"version": "2.1.3"},
+        },
+    }
+
+    with respx.mock() as mock:
+        mock.get("https://registry.npmjs.org/express").mock(
+            return_value=httpx.Response(200, json={"versions": {"4.18.2": {}, "4.21.2": {}}})
+        )
+        mock.get("https://registry.npmjs.org/express/4.21.2").mock(
+            return_value=httpx.Response(
+                200,
+                json={"dependencies": {"send": "0.19.0", "serve-static": "1.16.2", "qs": "6.13.0"}},
+            )
+        )
+        mock.get("https://registry.npmjs.org/send").mock(
+            return_value=httpx.Response(200, json={"versions": {"0.18.0": {}, "0.19.0": {}}})
+        )
+        mock.get("https://registry.npmjs.org/send/0.19.0").mock(
+            return_value=httpx.Response(200, json={"dependencies": {"debug": "2.6.9", "ms": "2.1.3"}})
+        )
+        mock.get("https://registry.npmjs.org/serve-static").mock(
+            return_value=httpx.Response(200, json={"versions": {"1.15.0": {}, "1.16.2": {}}})
+        )
+        mock.get("https://registry.npmjs.org/serve-static/1.16.2").mock(
+            return_value=httpx.Response(200, json={"dependencies": {"send": "0.19.0"}})
+        )
+        mock.get("https://registry.npmjs.org/qs").mock(
+            return_value=httpx.Response(200, json={"versions": {"6.11.0": {}, "6.13.0": {}}})
+        )
+        mock.get("https://registry.npmjs.org/qs/6.13.0").mock(
+            return_value=httpx.Response(200, json={"dependencies": {}})
+        )
+        mock.post("https://api.osv.dev/v1/querybatch").mock(
+            side_effect=lambda req: httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"vulns": [{"id": f"CVE-{q['package']['name']}"}]}
+                        if (q["package"]["name"], q["version"])
+                        in {("express", "4.18.2"), ("send", "0.18.0"), ("serve-static", "1.15.0"), ("qs", "6.11.0")}
+                        else {"vulns": []}
+                        for q in json.loads(req.content)["queries"]
+                    ]
+                },
+            )
+        )
+
+        scan = ScanResult(
+            scan_timestamp="2026-11-29T00:00:00Z",
+            total_packages_scanned=6,
+            total_vulnerabilities=4,
+            critical_count=0,
+            high_count=4,
+            medium_count=0,
+            low_count=0,
+            packages=[
+                PackageScanResult(
+                    name="express",
+                    version="4.18.2",
+                    ecosystem="npm",
+                    status="vulnerable",
+                    vulnerabilities=[_make_vuln("CVE-express")],
+                ),
+                PackageScanResult(
+                    name="send",
+                    version="0.18.0",
+                    ecosystem="npm",
+                    status="vulnerable",
+                    vulnerabilities=[_make_vuln("CVE-send")],
+                ),
+                PackageScanResult(
+                    name="serve-static",
+                    version="1.15.0",
+                    ecosystem="npm",
+                    status="vulnerable",
+                    vulnerabilities=[_make_vuln("CVE-serve-static")],
+                ),
+                PackageScanResult(
+                    name="qs",
+                    version="6.11.0",
+                    ecosystem="npm",
+                    status="vulnerable",
+                    vulnerabilities=[_make_vuln("CVE-qs")],
+                ),
+            ],
+            vulnerable_packages=["express", "send", "serve-static", "qs"],
+        )
+
+        async with httpx.AsyncClient() as client:
+            g = await build_dependency_graph(lockfile_content=lock_json, client=client, populate_from_registry=False)
+            ms_node = g.get_node("ms", "npm")
+            assert ms_node is not None and ms_node.installed_version == "2.1.3"
+            plan = await generate_upgrade_plan(client, scan, g, strategy="conservative")
+            assert plan.unresolvable == []
+            step_map = {s.package: s for s in plan.steps}
+            assert step_map["express"].to_version == "4.21.2"
+            assert step_map["express"].is_direct is True
+            assert step_map["send"].to_version == "0.19.0"
+            assert step_map["send"].is_direct is False
+            assert step_map["serve-static"].to_version == "1.16.2"
+            assert step_map["qs"].to_version == "6.13.0"
+
+
+@pytest.mark.asyncio
+async def test_co_solver_transitive_unresolvable_omits_bogus_alternatives():
+    with respx.mock() as mock:
+        mock.get("https://registry.npmjs.org/locked-child").mock(
+            return_value=httpx.Response(200, json={"versions": {"0.1.0": {}}})
+        )
+        mock.post("https://api.osv.dev/v1/querybatch").mock(
+            return_value=httpx.Response(200, json={"results": [{"vulns": [{"id": "CVE-CHILD"}]}]})
+        )
+        g = DependencyGraph()
+        g.add_node("parent-pkg", "1.0.0", "npm")
+        g.add_node("locked-child", "0.1.0", "npm")
+        g.add_edge(ROOT_NODE, "parent-pkg", "^1.0.0", "dependencies", "npm")
+        g.add_edge("parent-pkg", "locked-child", "0.1.0", "dependencies", "npm")
+
+        scan = ScanResult(
+            scan_timestamp="2026-11-29T00:00:00Z",
+            total_packages_scanned=2,
+            total_vulnerabilities=1,
+            critical_count=0,
+            high_count=1,
+            medium_count=0,
+            low_count=0,
+            packages=[
+                PackageScanResult(
+                    name="locked-child",
+                    version="0.1.0",
+                    ecosystem="npm",
+                    status="vulnerable",
+                    vulnerabilities=[_make_vuln("CVE-CHILD")],
+                )
+            ],
+            vulnerable_packages=["locked-child"],
+        )
+
+        async with httpx.AsyncClient() as client:
+            plan = await generate_upgrade_plan(client, scan, g, strategy="conservative")
+            assert len(plan.unresolvable) == 1
+            unres = plan.unresolvable[0]
+            assert unres.is_direct is False
+            assert unres.parent_packages == ["parent-pkg"]
+            assert unres.alternatives == []
+            assert "Cascade failure on" not in unres.blocking_reason_summary
+            assert "uninstall" not in unres.suggestion.lower() or "without uninstalling" in unres.suggestion.lower()

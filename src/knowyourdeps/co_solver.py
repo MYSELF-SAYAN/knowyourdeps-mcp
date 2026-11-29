@@ -21,14 +21,20 @@ from knowyourdeps.graph import (
 from knowyourdeps.models import (
     AlternativePackage,
     Ecosystem,
+    PackageScanResult,
     ScanResult,
     SimulationResult,
     UnresolvablePackage,
     UpgradePlan,
     UpgradeStep,
+    VulnerabilityRecord,
 )
 from knowyourdeps.providers.osv import batch_check_versions_for_cves
-from knowyourdeps.resolver import find_best_safe_version, get_available_versions
+from knowyourdeps.resolver import (
+    advisory_affects_version,
+    find_best_safe_version,
+    get_available_versions,
+)
 from knowyourdeps.semver_utils import compare_ecosystem_versions
 from knowyourdeps.simulator import simulate_upgrade
 
@@ -58,6 +64,44 @@ def _upgrade_cmd(name: str, ver: str, ecosystem: Ecosystem) -> str:
 
 def _rollback_cmd(name: str, ver: str, ecosystem: Ecosystem) -> str:
     return f"npm install {name}@{ver}" if ecosystem == "npm" else f"pip install {name}=={ver}"
+
+
+def summarize_blocking_reason(
+    pkg_name: str,
+    raw_reason: str,
+    parent_packages: list[str] | None = None,
+) -> str:
+    """Turn nested cascade tracebacks into a crisp 1-line junior-friendly explanation."""
+    text = (raw_reason or "").strip()
+    while "Cascade failure on " in text:
+        idx = text.find(": ")
+        if idx >= 0:
+            text = text[idx + 2 :].strip()
+        else:
+            break
+
+    if not text:
+        if parent_packages:
+            return f"Pinned by {', '.join(parent_packages[:2])}; requires parent upgrade or override."
+        return f"No non-breaking patched release compatible with current {pkg_name} constraints."
+
+    lower = text.lower()
+    if "no versions found" in lower:
+        return f"{pkg_name} metadata unavailable in registry."
+    if "circular or deep cascade" in lower:
+        if parent_packages:
+            return f"Tightly coupled inside {', '.join(parent_packages[:2])}; fix parent or apply override."
+        return f"Deep cyclic dependency constraints prevent isolated {pkg_name} upgrade."
+    if "no published version" in lower or "completely free of osv" in lower:
+        return f"No published {pkg_name} release resolves every reported advisory yet."
+    if "introduces new transitive cves" in lower:
+        return f"Latest {pkg_name} pulls sub-dependencies with known CVEs."
+
+    # Keep first clean clause without "(blocks ...)" spam
+    first = text.split(";", 1)[0].split(" (blocks ", 1)[0].strip()
+    if len(first) > 125:
+        first = first[:122].rstrip() + "..."
+    return first
 
 
 def _combined_command(steps: list[UpgradeStep]) -> str:
@@ -124,6 +168,7 @@ async def _resolve_node_with_cascades(
     respect_root_range: bool,
     extra_constraints: list[tuple[str, str]] | None = None,
     *,
+    vuln_advisories: dict[str, list[VulnerabilityRecord]] | None = None,
     reason_override: str | None = None,
     _depth: int = 0,
     _chain_visited: set[str] | None = None,
@@ -141,6 +186,7 @@ async def _resolve_node_with_cascades(
     current_ver = node.installed_version
     orig_ver = orig_versions.get(pkg_key, current_ver)
     cves_on_pkg = vuln_cves.get(pkg_key, [])
+    advs_on_pkg = (vuln_advisories or {}).get(pkg_key, [])
 
     safe_res = await find_best_safe_version(
         client,
@@ -151,12 +197,12 @@ async def _resolve_node_with_cascades(
         prefer=prefer,
         extra_constraints=extra_constraints,
         respect_root_range=respect_root_range,
+        known_advisories=advs_on_pkg,
     )
 
     candidate_pool: list[str] = []
     if safe_res.best_safe_version:
         candidate_pool.append(safe_res.best_safe_version)
-    # Include remaining sibling-compatible safe versions as fallbacks if primary pulls vulnerable transitive deps
     hard_cons = [
         (e.consumer, e.constraint) for e in working.consumers_of(node.name, node.ecosystem, include_root=False)
     ]
@@ -170,7 +216,7 @@ async def _resolve_node_with_cascades(
         if alt_v not in candidate_pool and all(satisfies_constraint(alt_v, c, node.ecosystem) for _, c in hard_cons):
             candidate_pool.append(alt_v)
 
-    # Co-solve upstream consumers if hard consumer constraints block ALL CVE-free versions (supports diamond deps)
+    # Co-solve upstream consumers if hard consumer constraints block ALL CVE-free versions
     paired_consumer_upgrades: list[tuple[str, str, list[tuple[str, str, str]]]] = []
     if not candidate_pool and safe_res.all_cve_free_versions and hard_cons and _depth < _MAX_CASCADE_DEPTH:
         blocking_edges = [
@@ -216,7 +262,6 @@ async def _resolve_node_with_cascades(
     last_failure = ""
     for target_ver in candidate_pool[:8]:
         sim_snapshot = working.clone()
-        # Apply any paired upstream consumer upgrade in the snapshot first
         snapshot_mutations: list[tuple[str, str, str, list[str], str]] = []
         for cons_name, cons_ver, cons_deps in paired_consumer_upgrades:
             c_key = canonical_pkg_key(cons_name, node.ecosystem)
@@ -243,7 +288,6 @@ async def _resolve_node_with_cascades(
             _visited=visited,
         )
 
-        # Reject candidate that directly introduces new CVEs on itself or unfixable new transitive deps
         target_only_cves = [c for c in sim.new_cves_introduced if f"({node.name}@{target_ver})" in c]
         if target_only_cves:
             last_failure = f"{node.name}@{target_ver} introduces CVEs: {', '.join(target_only_cves)}"
@@ -253,67 +297,89 @@ async def _resolve_node_with_cascades(
         target_deps = await fetch_version_dependencies(client, node.name, target_ver, node.ecosystem)
         sim_snapshot.update_node_version(node.name, node.ecosystem, target_ver, target_deps)
 
-        # Resolve any newly broken downstream dependencies (A -> B -> C cascade)
-        cascade_ok = True
-        for b_dep in sim.broken_dependencies:
-            dep_key = canonical_pkg_key(b_dep.package, node.ecosystem)
-            dep_node = sim_snapshot.nodes.get(dep_key)
-            if not dep_node:
-                cascade_ok = False
-                last_failure = f"Required dependency {b_dep.package} missing from graph."
-                break
-            ok, err_msg = await _resolve_node_with_cascades(
-                client,
-                dep_key,
-                orig_versions,
-                vuln_cves,
-                sim_snapshot,
-                planned,
-                prefer="lowest" if prefer == "lowest" else "highest",
-                respect_root_range=respect_root_range,
-                extra_constraints=[(f"{node.name}@{target_ver}", b_dep.constraint)],
-                reason_override=f"Required by {node.name}@{target_ver} ({b_dep.constraint})",
-                _depth=_depth + 1,
-                _chain_visited=visited,
-            )
-            if not ok:
-                cascade_ok = False
-                last_failure = f"Cascade failure on {b_dep.package}: {err_msg}"
-                break
-
-        # Also check if any paired upstream consumer broke its own downstream dependencies
-        if cascade_ok and paired_consumer_upgrades:
+        # Multi-pass sibling-safe cascade resolution (prevents e.g. serve-static@old falsely blocking send@new)
+        pending_broken: list[tuple[str, str, str, str]] = []
+        seen_pending_keys: set[str] = set()
+        broken_keys = {canonical_pkg_key(b.package, node.ecosystem) for b in sim.broken_dependencies}
+        topo_broken = sim_snapshot.topological_order(broken_keys)
+        b_map = {canonical_pkg_key(b.package, node.ecosystem): b for b in sim.broken_dependencies}
+        owner_label = f"{node.name}@{target_ver}"
+        for bk in topo_broken:
+            if bk in b_map and bk not in seen_pending_keys:
+                b = b_map[bk]
+                seen_pending_keys.add(bk)
+                pending_broken.append(
+                    (owner_label, b.package, b.constraint, f"Required by {owner_label} ({b.constraint})")
+                )
+        if paired_consumer_upgrades:
             for cons_name, cons_ver, _ in paired_consumer_upgrades:
                 cons_node = sim_snapshot.get_node(cons_name, node.ecosystem)
                 if not cons_node:
                     continue
+                cons_label = f"{cons_name}@{cons_ver}"
                 for out_edge in list(cons_node.edges_out):
                     d_node = sim_snapshot.get_node(out_edge.dependency, node.ecosystem)
-                    if d_node and not satisfies_constraint(
-                        d_node.installed_version, out_edge.constraint, node.ecosystem
-                    ):
-                        ok, err_msg = await _resolve_node_with_cascades(
-                            client,
-                            canonical_pkg_key(d_node.name, node.ecosystem),
-                            orig_versions,
-                            vuln_cves,
-                            sim_snapshot,
-                            planned,
-                            prefer="lowest",
-                            respect_root_range=respect_root_range,
-                            extra_constraints=[(f"{cons_name}@{cons_ver}", out_edge.constraint)],
-                            reason_override=f"Required by co-upgraded {cons_name}@{cons_ver} ({out_edge.constraint})",
-                            _depth=_depth + 1,
-                            _chain_visited=visited,
-                        )
-                        if not ok:
-                            cascade_ok = False
-                            last_failure = f"Cascade failure on {d_node.name}: {err_msg}"
-                            break
-                if not cascade_ok:
+                    if d_node and not satisfies_constraint(d_node.installed_version, out_edge.constraint, node.ecosystem):
+                        dk = canonical_pkg_key(d_node.name, node.ecosystem)
+                        if dk not in seen_pending_keys:
+                            seen_pending_keys.add(dk)
+                            pending_broken.append(
+                                (
+                                    cons_label,
+                                    d_node.name,
+                                    out_edge.constraint,
+                                    f"Required by co-upgraded {cons_label} ({out_edge.constraint})",
+                                )
+                            )
+
+        planned_backup = dict(planned)
+        cascade_ok = True
+        remaining = list(pending_broken)
+        while remaining:
+            made_progress = False
+            next_remaining: list[tuple[str, str, str, str]] = []
+            pass_failure = ""
+            for src_label, dep_name, dep_constraint, dep_reason in remaining:
+                dep_key = canonical_pkg_key(dep_name, node.ecosystem)
+                dep_node = sim_snapshot.nodes.get(dep_key)
+                if not dep_node:
+                    cascade_ok = False
+                    last_failure = f"Required dependency {dep_name} missing from graph."
                     break
+                if satisfies_constraint(dep_node.installed_version, dep_constraint, node.ecosystem):
+                    made_progress = True
+                    continue
+                ok, err_msg = await _resolve_node_with_cascades(
+                    client,
+                    dep_key,
+                    orig_versions,
+                    vuln_cves,
+                    sim_snapshot,
+                    planned,
+                    prefer="lowest" if prefer == "lowest" else "highest",
+                    respect_root_range=respect_root_range,
+                    extra_constraints=[(src_label, dep_constraint)],
+                    vuln_advisories=vuln_advisories,
+                    reason_override=dep_reason,
+                    _depth=_depth + 1,
+                    _chain_visited=visited,
+                )
+                if ok:
+                    made_progress = True
+                else:
+                    pass_failure = f"Cascade failure on {dep_name}: {err_msg}"
+                    next_remaining.append((src_label, dep_name, dep_constraint, dep_reason))
+            if not cascade_ok:
+                break
+            if next_remaining and not made_progress:
+                cascade_ok = False
+                last_failure = pass_failure
+                break
+            remaining = next_remaining
 
         if not cascade_ok:
+            planned.clear()
+            planned.update(planned_backup)
             continue
 
         # Check remaining broken consumers unless handled by cascade/pairing
@@ -325,11 +391,15 @@ async def _resolve_node_with_cascades(
                 not in {canonical_pkg_key(cn, node.ecosystem) for cn, _, _ in paired_consumer_upgrades}
             ]
             if unhandled:
+                planned.clear()
+                planned.update(planned_backup)
                 last_failure = "; ".join(f"{u.required_by} constrains {node.name} {u.constraint}" for u in unhandled)
                 continue
 
         # Reject if new transitive deps introduce CVEs that remain unresolved
         if sim.new_cves_introduced:
+            planned.clear()
+            planned.update(planned_backup)
             last_failure = f"Introduces new transitive CVEs: {', '.join(sim.new_cves_introduced)}"
             continue
 
@@ -408,10 +478,14 @@ async def generate_upgrade_plan(
 
     orig_versions = {k: n.installed_version for k, n in working.nodes.items()}
 
-    # Collect target vulnerabilities according to strategy
+    # Collect target vulnerabilities & active advisories according to strategy
     vuln_cves: dict[str, list[str]] = {}
+    vuln_advisories: dict[str, list[VulnerabilityRecord]] = {}
+    scan_pkg_map: dict[str, PackageScanResult] = {}
     target_keys: set[str] = set()
     for p in scan_result.packages:
+        key = canonical_pkg_key(p.name, p.ecosystem)
+        scan_pkg_map[key] = p
         active = [v for v in p.vulnerabilities if v.affects_installed_version]
         if not active:
             continue
@@ -422,11 +496,11 @@ async def generate_upgrade_plan(
                     f"Skipped {p.name}@{p.version} ({len(active)} MEDIUM/LOW advisories) due to strategy='minimal'."
                 )
                 continue
-            cves = [v.cve_id or v.id for v in crit_high]
+            selected = crit_high
         else:
-            cves = [v.cve_id or v.id for v in active]
-        key = canonical_pkg_key(p.name, p.ecosystem)
-        vuln_cves[key] = cves
+            selected = active
+        vuln_advisories[key] = selected
+        vuln_cves[key] = [v.cve_id or v.id for v in selected]
         target_keys.add(key)
 
     if not target_keys:
@@ -451,12 +525,15 @@ async def generate_upgrade_plan(
     topo_targets = working.topological_order(target_keys)
     for key in topo_targets:
         if key in planned:
-            # Already cascade-upgraded by an earlier package; verify its existing target fixes its CVEs
             existing = planned[key]
             cves_check = await batch_check_versions_for_cves(
                 client, existing.name, [existing.to_version], existing.ecosystem
             )
-            if existing.to_version not in cves_check:
+            adv_residual = any(
+                advisory_affects_version(a, existing.to_version, existing.ecosystem)
+                for a in vuln_advisories.get(key, [])
+            )
+            if existing.to_version not in cves_check and not adv_residual:
                 for cve in vuln_cves.get(key, []):
                     if cve not in existing.cves_fixed:
                         existing.cves_fixed.append(cve)
@@ -471,9 +548,45 @@ async def generate_upgrade_plan(
             planned,
             prefer=prefer,
             respect_root_range=respect_root_range,
+            vuln_advisories=vuln_advisories,
         )
         if not ok:
             unresolvable_reasons[key] = err_msg
+
+    # Second pass: parent upgrades later in Pass 1 (e.g. express@4.21.2) may have already fixed
+    # or unblocked earlier failing transitive leaves (e.g. qs, send, cookie, path-to-regexp).
+    if unresolvable_reasons:
+        for key in list(unresolvable_reasons.keys()):
+            if key in planned:
+                existing = planned[key]
+                cves_check = await batch_check_versions_for_cves(
+                    client, existing.name, [existing.to_version], existing.ecosystem
+                )
+                adv_residual = any(
+                    advisory_affects_version(a, existing.to_version, existing.ecosystem)
+                    for a in vuln_advisories.get(key, [])
+                )
+                if existing.to_version not in cves_check and not adv_residual:
+                    for cve in vuln_cves.get(key, []):
+                        if cve not in existing.cves_fixed:
+                            existing.cves_fixed.append(cve)
+                    unresolvable_reasons.pop(key, None)
+                    continue
+            ok, err_msg = await _resolve_node_with_cascades(
+                client,
+                key,
+                orig_versions,
+                vuln_cves,
+                working,
+                planned,
+                prefer=prefer,
+                respect_root_range=respect_root_range,
+                vuln_advisories=vuln_advisories,
+            )
+            if ok:
+                unresolvable_reasons.pop(key, None)
+            else:
+                unresolvable_reasons[key] = err_msg
 
     # Final ordering: topological leaf-first order on the final mutated working graph
     final_order = working.topological_order(set(planned.keys()))
@@ -495,22 +608,44 @@ async def generate_upgrade_plan(
                     f"{dep_node.name} {edge.constraint} (resolved {dep_node.installed_version})."
                 )
 
+    def _resolve_origin(pkg_key: str, pkg_name: str, eco: Ecosystem) -> tuple[bool, list[str]]:
+        is_dir, parents, _chains = graph.parent_chains_of(pkg_name, eco)
+        scan_rec = scan_pkg_map.get(pkg_key)
+        if scan_rec and scan_rec.is_direct is not None and not graph.root_edges and not parents:
+            return bool(scan_rec.is_direct), list(scan_rec.parent_packages)
+        return is_dir, parents
+
     steps: list[UpgradeStep] = []
     all_fixed_cves: set[str] = set()
     max_risk: Literal["none", "low", "medium", "high"] = "none"
 
     for idx, mut in enumerate(ordered_mutations, start=1):
-        all_fixed_cves.update(mut.cves_fixed)
+        adv_list = vuln_advisories.get(mut.pkg_key, [])
+        if adv_list:
+            remaining_advs = [
+                a for a in adv_list if advisory_affects_version(a, mut.to_version, mut.ecosystem)
+            ]
+            remaining_ids = {a.cve_id or a.id for a in remaining_advs}
+            effective_fixed = [c for c in mut.cves_fixed if c not in remaining_ids]
+            remaining_count = len(remaining_advs)
+        else:
+            effective_fixed = list(mut.cves_fixed)
+            remaining_count = 0
+
+        is_dir, parents = _resolve_origin(mut.pkg_key, mut.name, mut.ecosystem)
+        all_fixed_cves.update(effective_fixed)
         if _RISK_ORDER[mut.risk] > _RISK_ORDER[max_risk]:
             max_risk = mut.risk
+
         step_alts: list[AlternativePackage] = list(mut.alternatives)
-        if mut.breaking_changes and not step_alts:
+        if mut.breaking_changes and not step_alts and is_dir:
             try:
                 step_alts = await search_alternatives_v2(
                     client, mut.name, mut.ecosystem, graph=working, limit=3
                 )
             except Exception:
                 step_alts = []
+
         steps.append(
             UpgradeStep(
                 order=idx,
@@ -522,12 +657,14 @@ async def generate_upgrade_plan(
                 upgrade_command=_upgrade_cmd(mut.name, mut.to_version, mut.ecosystem),
                 rollback_command=_rollback_cmd(mut.name, mut.from_version, mut.ecosystem),
                 risk=mut.risk,
-                cves_fixed=mut.cves_fixed,
+                cves_fixed=effective_fixed,
                 breaking_changes=mut.breaking_changes,
                 consumers_checked=mut.consumers_checked,
-                cves_remaining_count=0,
+                cves_remaining_count=remaining_count,
                 simulation=mut.simulation,
                 alternatives=step_alts,
+                is_direct=is_dir,
+                parent_packages=parents,
             )
         )
 
@@ -536,12 +673,25 @@ async def generate_upgrade_plan(
         node = graph.nodes.get(key) or working.nodes.get(key)
         if not node:
             continue
-        alts = await search_alternatives_v2(client, node.name, node.ecosystem, graph=working, limit=3)
-        alt_suggestion = (
-            f"Consider migrating to '{alts[0].name}'."
-            if alts
-            else f"Pin/isolate '{node.name}' or review vendor advisories manually."
-        )
+        is_dir, parents = _resolve_origin(key, node.name, node.ecosystem)
+        # Never suggest replacement libraries (npm uninstall) for internal transitive dependencies
+        alts: list[AlternativePackage] = []
+        if is_dir:
+            alts = await search_alternatives_v2(client, node.name, node.ecosystem, graph=working, limit=3)
+
+        if is_dir:
+            alt_suggestion = (
+                f"Consider migrating to '{alts[0].name}'."
+                if alts
+                else f"Review major upgrade or pin '{node.name}' safely."
+            )
+        else:
+            parent_label = ", ".join(parents[:2]) if parents else "upstream parent"
+            alt_suggestion = (
+                f"Transitive dependency pulled by '{parent_label}'. Upgrade the parent package or add a "
+                f"dependency override / constraint without uninstalling it directly."
+            )
+
         unresolvable_list.append(
             UnresolvablePackage(
                 package=node.name,
@@ -550,6 +700,9 @@ async def generate_upgrade_plan(
                 reason=reason,
                 suggestion=alt_suggestion,
                 alternatives=alts,
+                is_direct=is_dir,
+                parent_packages=parents,
+                blocking_reason_summary=summarize_blocking_reason(node.name, reason, parents),
             )
         )
 

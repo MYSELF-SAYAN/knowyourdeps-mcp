@@ -20,10 +20,17 @@ from knowyourdeps.graph import build_dependency_graph
 from knowyourdeps.http_client import get_http_client
 from knowyourdeps.models import (
     AlternativePackage,
+    DependencyOriginsInput,
+    DependencyOriginsResult,
     Ecosystem,
     FixGuidance,
     FixGuidanceInput,
+    GenerateOverridesInput,
+    GenerateRemediationMermaidInput,
+    GenerateVulnerabilityMermaidInput,
     JsonContent,
+    MermaidDiagramOutput,
+    OverrideResolutionsResult,
     PackageTarget,
     ParseLockFileInput,
     ParseManifestInput,
@@ -41,6 +48,8 @@ from knowyourdeps.models import (
     SuggestedChangesMdInput,
     UpgradePlan,
 )
+from knowyourdeps.origins import analyze_dependency_origins as run_analyze_origins
+from knowyourdeps.overrides import generate_override_resolutions as run_generate_overrides
 from knowyourdeps.parsers import (
     parse_manifest as run_parse_manifest,
 )
@@ -56,6 +65,12 @@ from knowyourdeps.reporters import (
 )
 from knowyourdeps.resolver import find_best_safe_version
 from knowyourdeps.simulator import simulate_upgrade
+from knowyourdeps.visualizer import (
+    generate_remediation_mermaid as run_generate_remediation_mermaid,
+)
+from knowyourdeps.visualizer import (
+    generate_vulnerability_mermaid as run_generate_vulnerability_mermaid,
+)
 
 # Initialize the Model Context Protocol Server
 mcp = MCPServer(
@@ -246,22 +261,30 @@ def generate_vulnerability_report_md(
     upgrade_plan: UpgradePlan | None = None,
     simulations: dict[str, SimulationResult] | None = None,
     alternatives: dict[str, list[AlternativePackage]] | None = None,
+    dependency_origins: DependencyOriginsResult | None = None,
+    mermaid_diagram: MermaidDiagramOutput | str | None = None,
+    lockfile_content: JsonContent | list[str] | None = None,
+    manifest_content: JsonContent | list[str] | None = None,
 ) -> ReportOutput:
-    """Generate a hyperlinked Markdown vulnerability audit report with unified per-package remediation.
+    """Generate a visual, hyperlinked Markdown vulnerability audit report with unified per-package fixes.
 
-    Groups CVEs per package with ONE single simulated CVE-free target version instead of conflicting
-    per-CVE install commands, hyperlinks every CVE/GHSA/OSV/package URL, and omits clean packages by
-    default unless requested (`include_clean_packages=True`).
+    Separates direct dependencies from transitive sub-dependencies grouped under parents, embeds a valid
+    Mermaid supply-chain graph, keeps clean packages omitted unless requested (`include_clean_packages=True`),
+    and eliminates conflicting per-CVE install lines.
 
     Args:
         scan_result: The complete ScanResult object returned by scan_vulnerabilities.
         output_path: Target path for markdown report (default: 'output/vulnerability-report.md').
         project_name: Title of the project to display in the header.
-        include_alternatives: Whether to include verified replacement packages when blocked or breaking.
+        include_alternatives: Whether to include verified replacement packages when direct & blocked/breaking.
         include_clean_packages: Whether to include clean packages table (default False; ask user first).
         upgrade_plan: Optional UpgradePlan from get_upgrade_plan for unified simulation-backed fixes.
         simulations: Optional per-package SimulationResult dictionary.
         alternatives: Optional per-package AlternativePackage list dictionary.
+        dependency_origins: Optional DependencyOriginsResult returned by analyze_dependency_origins.
+        mermaid_diagram: Optional MermaidDiagramOutput or raw Mermaid string from generate_vulnerability_mermaid.
+        lockfile_content: Optional lockfile fallback when dependency_origins was omitted.
+        manifest_content: Optional manifest fallback when dependency_origins was omitted.
     """
     return _run_tool_sync(
         lambda: generate_markdown_report(
@@ -270,6 +293,10 @@ def generate_vulnerability_report_md(
                 upgrade_plan=upgrade_plan,
                 simulations=simulations,
                 alternatives=alternatives,
+                dependency_origins=dependency_origins,
+                mermaid_diagram=mermaid_diagram,
+                lockfile_content=lockfile_content,
+                manifest_content=manifest_content,
                 output_path=output_path,
                 project_name=project_name,
                 include_alternatives=include_alternatives,
@@ -288,6 +315,7 @@ def generate_vulnerability_report_csv(
     output_path: str = "output/vulnerability-report.csv",
     include_clean_packages: bool = True,
     upgrade_plan: UpgradePlan | None = None,
+    dependency_origins: DependencyOriginsResult | None = None,
 ) -> ReportOutput:
     """Generate a 23-column Excel-compatible CSV audit report from vulnerability scan results.
 
@@ -299,12 +327,14 @@ def generate_vulnerability_report_csv(
         output_path: Target path for CSV report (default: 'output/vulnerability-report.csv').
         include_clean_packages: Whether to include clean packages with 0 CVEs (default True for Excel).
         upgrade_plan: Optional UpgradePlan from get_upgrade_plan to populate unified target version columns.
+        dependency_origins: Optional DependencyOriginsResult to tag `dependency_group` cleanly as direct vs transitive.
     """
     return _run_tool_sync(
         lambda: generate_csv_report(
             ReportCsvInput(
                 scan_result=scan_result,
                 upgrade_plan=upgrade_plan,
+                dependency_origins=dependency_origins,
                 output_path=output_path,
                 include_clean_packages=include_clean_packages,
             )
@@ -324,12 +354,16 @@ def generate_suggested_changes_md(
     output_path: str = "output/suggested-changes.md",
     project_name: str = "Project",
     manifest_files: list[str] | None = None,
+    dependency_origins: DependencyOriginsResult | None = None,
+    override_resolutions: OverrideResolutionsResult | None = None,
+    mermaid_diagram: MermaidDiagramOutput | str | None = None,
+    lockfile_content: JsonContent | list[str] | None = None,
+    manifest_content: JsonContent | list[str] | None = None,
 ) -> ReportOutput:
-    """Generate a plain-English developer remediation & simulation action plan (`output/suggested-changes.md`).
+    """Generate a clean, visual, junior-dev-friendly remediation action plan (`output/suggested-changes.md`).
 
-    Combines scan findings and co-solver simulation results across npm and PyPI into step-by-step
-    ordered upgrade commands, blast-radius proofs, pinned drop-in alternatives, rollback commands,
-    and a phased future hardening roadmap.
+    Combines scan findings, origin tracing, Mermaid workflow flowchart, lockfile overrides/constraints,
+    and co-solver simulation results across npm and PyPI with collapsible long CVE lists and rollback commands.
 
     Args:
         scan_result: ScanResult returned by scan_vulnerabilities.
@@ -339,6 +373,11 @@ def generate_suggested_changes_md(
         output_path: Target path for the action plan (default: 'output/suggested-changes.md').
         project_name: Project title for report header.
         manifest_files: List of scanned manifest/lockfile filenames for traceability.
+        dependency_origins: Optional DependencyOriginsResult returned by analyze_dependency_origins.
+        override_resolutions: Optional OverrideResolutionsResult returned by generate_override_resolutions.
+        mermaid_diagram: Optional MermaidDiagramOutput or raw Mermaid string from generate_remediation_mermaid.
+        lockfile_content: Optional lockfile fallback when dependency_origins/overrides were omitted.
+        manifest_content: Optional manifest fallback when dependency_origins/overrides were omitted.
     """
     return _run_tool_sync(
         lambda: generate_suggested_changes_report(
@@ -347,6 +386,11 @@ def generate_suggested_changes_md(
                 upgrade_plan=upgrade_plan,
                 simulations=simulations,
                 alternatives=alternatives,
+                dependency_origins=dependency_origins,
+                override_resolutions=override_resolutions,
+                mermaid_diagram=mermaid_diagram,
+                lockfile_content=lockfile_content,
+                manifest_content=manifest_content,
                 output_path=output_path,
                 project_name=project_name,
                 manifest_files=list(manifest_files or []),
@@ -535,6 +579,154 @@ async def get_upgrade_plan(
         return await generate_upgrade_plan(client, scan_result, graph, strategy=strategy)
 
     return await _run_tool_async(_run)
+
+
+# ---------------------------------------------------------------------------
+# Tool 14: analyze_dependency_origins
+# ---------------------------------------------------------------------------
+@mcp.tool()
+async def analyze_dependency_origins(
+    scan_result: ScanResult | None = None,
+    lockfile_content: JsonContent | list[str] | None = None,
+    manifest_content: JsonContent | list[str] | None = None,
+    vulnerable_only: bool = False,
+) -> DependencyOriginsResult:
+    """Distinguish direct manifest dependencies from transitive sub-dependencies and trace parent chains (npm & PyPI).
+
+    Args:
+        scan_result: Optional ScanResult returned by scan_vulnerabilities.
+        lockfile_content: Raw text, line list, or parsed JSON of package-lock.json, yarn.lock, pnpm-lock.yaml, uv.lock, or poetry.lock.
+        manifest_content: Raw text, line list, or parsed JSON of package.json, requirements.txt, or pyproject.toml.
+        vulnerable_only: If True and scan_result is provided, only return records for vulnerable packages.
+    """
+
+    async def _run() -> DependencyOriginsResult:
+        client = get_http_client()
+        return await run_analyze_origins(
+            DependencyOriginsInput(
+                scan_result=scan_result,
+                lockfile_content=lockfile_content,
+                manifest_content=manifest_content,
+                vulnerable_only=vulnerable_only,
+            ),
+            client=client,
+        )
+
+    return await _run_tool_async(_run)
+
+
+# ---------------------------------------------------------------------------
+# Tool 15: generate_override_resolutions
+# ---------------------------------------------------------------------------
+@mcp.tool()
+async def generate_override_resolutions(
+    scan_result: ScanResult,
+    upgrade_plan: UpgradePlan | None = None,
+    dependency_origins: DependencyOriginsResult | None = None,
+    lockfile_content: JsonContent | list[str] | None = None,
+    manifest_content: JsonContent | list[str] | None = None,
+) -> OverrideResolutionsResult:
+    """Generate npm overrides/resolutions and Python constraints.txt / uv constraint snippets for pinned transitive packages.
+
+    Args:
+        scan_result: ScanResult returned by scan_vulnerabilities.
+        upgrade_plan: Optional UpgradePlan from get_upgrade_plan.
+        dependency_origins: Optional precomputed DependencyOriginsResult from analyze_dependency_origins.
+        lockfile_content: Optional lockfile content when dependency_origins was omitted.
+        manifest_content: Optional manifest content when dependency_origins was omitted.
+    """
+
+    async def _run() -> OverrideResolutionsResult:
+        client = get_http_client()
+        return await run_generate_overrides(
+            GenerateOverridesInput(
+                scan_result=scan_result,
+                upgrade_plan=upgrade_plan,
+                dependency_origins=dependency_origins,
+                lockfile_content=lockfile_content,
+                manifest_content=manifest_content,
+            ),
+            client=client,
+        )
+
+    return await _run_tool_async(_run)
+
+
+# ---------------------------------------------------------------------------
+# Tool 16: generate_vulnerability_mermaid
+# ---------------------------------------------------------------------------
+@mcp.tool()
+async def generate_vulnerability_mermaid(
+    scan_result: ScanResult,
+    upgrade_plan: UpgradePlan | None = None,
+    dependency_origins: DependencyOriginsResult | None = None,
+    lockfile_content: JsonContent | list[str] | None = None,
+    manifest_content: JsonContent | list[str] | None = None,
+    include_clean_direct: bool = True,
+    max_nodes: int = 28,
+    direction: Literal["LR", "TD"] = "LR",
+) -> MermaidDiagramOutput:
+    """Generate a GitHub/VS Code-safe Mermaid `flowchart` showing direct packages, transitive children, and CVE exposure.
+
+    Args:
+        scan_result: ScanResult returned by scan_vulnerabilities.
+        upgrade_plan: Optional UpgradePlan to annotate recommended upgrade versions in node labels.
+        dependency_origins: Optional precomputed DependencyOriginsResult from analyze_dependency_origins.
+        lockfile_content: Optional lockfile content if dependency_origins was omitted.
+        manifest_content: Optional manifest content if dependency_origins was omitted.
+        include_clean_direct: Include clean direct dependencies alongside vulnerable paths.
+        max_nodes: Maximum nodes rendered before summarizing lower-severity leaves (5-80).
+        direction: Flowchart orientation ('LR' left-to-right or 'TD' top-down).
+    """
+
+    async def _run() -> MermaidDiagramOutput:
+        return await run_generate_vulnerability_mermaid(
+            GenerateVulnerabilityMermaidInput(
+                scan_result=scan_result,
+                upgrade_plan=upgrade_plan,
+                dependency_origins=dependency_origins,
+                lockfile_content=lockfile_content,
+                manifest_content=manifest_content,
+                include_clean_direct=include_clean_direct,
+                max_nodes=max_nodes,
+                direction=direction,
+            )
+        )
+
+    return await _run_tool_async(_run)
+
+
+# ---------------------------------------------------------------------------
+# Tool 17: generate_remediation_mermaid
+# ---------------------------------------------------------------------------
+@mcp.tool()
+def generate_remediation_mermaid(
+    scan_result: ScanResult,
+    upgrade_plan: UpgradePlan | None = None,
+    dependency_origins: DependencyOriginsResult | None = None,
+    override_resolutions: OverrideResolutionsResult | None = None,
+    direction: Literal["TD", "LR"] = "TD",
+) -> MermaidDiagramOutput:
+    """Generate a junior-dev-friendly Mermaid `flowchart TD` visualizing the safe upgrade order and verification steps.
+
+    Args:
+        scan_result: ScanResult returned by scan_vulnerabilities.
+        upgrade_plan: Simulated multi-package UpgradePlan returned by get_upgrade_plan.
+        dependency_origins: Optional precomputed DependencyOriginsResult from analyze_dependency_origins.
+        override_resolutions: Optional OverrideResolutionsResult from generate_override_resolutions.
+        direction: Flowchart orientation ('TD' top-down or 'LR' left-to-right).
+    """
+    return _run_tool_sync(
+        lambda: run_generate_remediation_mermaid(
+            GenerateRemediationMermaidInput(
+                scan_result=scan_result,
+                upgrade_plan=upgrade_plan,
+                dependency_origins=dependency_origins,
+                override_resolutions=override_resolutions,
+                direction=direction,
+            )
+        )
+    )
 
 
 def build_dual_http_app(host: str = "0.0.0.0") -> Starlette:

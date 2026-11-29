@@ -5,6 +5,7 @@ import io
 from pathlib import Path
 
 from knowyourdeps.models import ReportCsvInput, ReportOutput, ScanResult
+from knowyourdeps.origins import origin_key, origins_lookup
 from knowyourdeps.reporters.common import resolve_package_remediation
 
 CSV_HEADERS: list[str] = [
@@ -49,7 +50,12 @@ def generate_csv_report(report_input: ReportCsvInput) -> ReportOutput:
 
     writer.writerow(CSV_HEADERS)
 
+    orig_map = origins_lookup(report_input.dependency_origins)
+
     for pkg in scan.packages:
+        origin = orig_map.get(origin_key(pkg.name, pkg.ecosystem))
+        dep_group = origin.dependency_group if origin is not None else pkg.group
+
         if not pkg.vulnerabilities:
             if not report_input.include_clean_packages:
                 continue
@@ -58,7 +64,7 @@ def generate_csv_report(report_input: ReportCsvInput) -> ReportOutput:
                     pkg.name,
                     pkg.version,
                     pkg.ecosystem,
-                    pkg.group,
+                    dep_group,
                     "CLEAN",
                     "",
                     "",
@@ -81,12 +87,12 @@ def generate_csv_report(report_input: ReportCsvInput) -> ReportOutput:
                 ]
             )
         else:
-            rem = resolve_package_remediation(pkg, upgrade_plan=report_input.upgrade_plan)
+            rem = resolve_package_remediation(pkg, upgrade_plan=report_input.upgrade_plan, origin=origin)
             rec_ver = rem.target_version or ("Blocked" if rem.kind == "unresolvable" else "")
             safety_status = {
                 "simulated_upgrade": "BREAKING_MAJOR_CHECK" if rem.breaking_changes else "SAFE_SIMULATED_UPGRADE",
                 "highest_patched": "HIGHEST_PATCHED_UNSIMULATED",
-                "unresolvable": "BLOCKED_USE_ALTERNATIVE",
+                "unresolvable": "BLOCKED_USE_ALTERNATIVE" if rem.is_direct else "BLOCKED_PINNED_TRANSITIVE",
                 "manual": "NO_UPSTREAM_PATCH",
             }[rem.kind]
 
@@ -96,7 +102,7 @@ def generate_csv_report(report_input: ReportCsvInput) -> ReportOutput:
                         pkg.name,
                         pkg.version,
                         pkg.ecosystem,
-                        pkg.group,
+                        dep_group,
                         "VULNERABLE" if adv.affects_installed_version else "HISTORICAL",
                         adv.id,
                         adv.cve_id or "",

@@ -11,11 +11,11 @@ from knowyourdeps.constraints import (
     sort_versions,
 )
 from knowyourdeps.graph import ROOT_NODE, DependencyGraph
-from knowyourdeps.models import Ecosystem, SafeVersionResult
+from knowyourdeps.models import Ecosystem, SafeVersionResult, VulnerabilityRecord
 from knowyourdeps.providers.npm import get_npm_versions
 from knowyourdeps.providers.osv import batch_check_versions_for_cves
 from knowyourdeps.providers.pypi import get_pypi_versions
-from knowyourdeps.semver_utils import compare_ecosystem_versions
+from knowyourdeps.semver_utils import compare_ecosystem_versions, is_semver_in_range
 
 _EXACT_RANGE_TOKENS = ("^", "~", ">", "<", "*", "x", "X", "|", " ", ",")
 
@@ -35,6 +35,43 @@ def _format_upgrade_command(package_name: str, target_version: str | None, ecosy
     if ecosystem == "npm":
         return f"npm install {package_name}@{target_version}"
     return f"pip install --upgrade {package_name}=={target_version}"
+
+
+def advisory_affects_version(vuln: VulnerabilityRecord, version: str, ecosystem: Ecosystem) -> bool:
+    """Evaluate whether a known advisory still affects candidate `version` (npm SemVer & PyPI PEP 440)."""
+    if not version or version == "latest":
+        return False
+
+    rng = (vuln.affected_range or "").strip()
+    if rng and rng.lower() not in ("all prior versions", "unknown", "*"):
+        # For PyPI, normalize comma-separated OR ranges carefully; is_semver_in_range splits on '|' and '&' clauses
+        if ecosystem == "pypi":
+            clauses = [c.strip() for c in rng.split("|") if c.strip()]
+            for clause in clauses:
+                try:
+                    if satisfies_constraint(version, clause, "pypi", include_prerelease=True):
+                        return True
+                except Exception:
+                    if is_semver_in_range(version, clause):
+                        return True
+        else:
+            if is_semver_in_range(version, rng):
+                return True
+
+        # Guard against imprecise advisory strings when fixed_version is explicitly higher on same branch
+        return bool(
+            vuln.fixed_version
+            and vuln.affects_installed_version
+            and major_version(version, ecosystem) == major_version(vuln.fixed_version, ecosystem)
+            and compare_ecosystem_versions(version, vuln.fixed_version, ecosystem) < 0
+            and "|" not in rng
+            and not rng.startswith((">", "="))
+        )
+
+    if vuln.fixed_version:
+        return compare_ecosystem_versions(version, vuln.fixed_version, ecosystem) < 0
+
+    return False
 
 
 async def get_available_versions(
@@ -60,12 +97,15 @@ async def find_best_safe_version(
     allow_major_upgrade: bool = True,
     respect_root_range: bool = True,
     max_candidates: int = 450,
+    known_advisories: list[VulnerabilityRecord] | None = None,
 ) -> SafeVersionResult:
     """Resolve the safest CVE-free upgrade version satisfying all consumer constraints.
 
     - Prefers staying within non-exact project manifest (root) ranges and same major version first,
       crossing major versions only when needed (unless `respect_root_range=False` for aggressive upgrades).
     - Respects every third-party consumer constraint in `graph` as hard constraints.
+    - Cross-checks any known multi-source advisories (NVD/GHSA/OSV) so candidate targets never lag behind
+      advisory fixed bounds (e.g. GHSA requiring 1.21.0 even if OSV missed 1.20.0).
     """
     notes: list[str] = []
     all_raw = await get_available_versions(client, package_name, ecosystem)
@@ -102,8 +142,28 @@ async def find_best_safe_version(
         check_targets.append(current_version)
 
     cve_map = await batch_check_versions_for_cves(client, package_name, check_targets, ecosystem)
-    all_cve_free = [v for v in upgrade_pool[:max_candidates] if v not in cve_map]
-    current_is_clean = bool(current_version and current_version != "latest" and current_version not in cve_map)
+    active_advisories = [a for a in (known_advisories or []) if a.affects_installed_version or a.fixed_version]
+    filtered_by_advisory: set[str] = set()
+    all_cve_free: list[str] = []
+    for v in upgrade_pool[:max_candidates]:
+        if v in cve_map:
+            continue
+        if active_advisories and any(advisory_affects_version(adv, v, ecosystem) for adv in active_advisories):
+            filtered_by_advisory.add(v)
+            continue
+        all_cve_free.append(v)
+
+    current_is_clean = bool(
+        current_version
+        and current_version != "latest"
+        and current_version not in cve_map
+        and not any(advisory_affects_version(adv, current_version, ecosystem) for adv in active_advisories)
+    )
+    if filtered_by_advisory:
+        notes.append(
+            f"Excluded {len(filtered_by_advisory)} candidate(s) still affected by scan advisories "
+            f"(e.g. {', '.join(sorted(filtered_by_advisory)[:3])})."
+        )
 
     if current_is_clean and not extra_constraints:
         notes.append(f"Installed version {current_version} has 0 OSV vulnerabilities.")

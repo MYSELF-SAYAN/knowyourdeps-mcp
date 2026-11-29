@@ -14,8 +14,15 @@ from knowyourdeps.graph import build_dependency_graph
 from knowyourdeps.http_client import close_http_client, get_http_client
 from knowyourdeps.models import (
     AlternativePackage,
+    DependencyOriginsInput,
+    DependencyOriginsResult,
     FixGuidance,
     FixGuidanceInput,
+    GenerateOverridesInput,
+    GenerateRemediationMermaidInput,
+    GenerateVulnerabilityMermaidInput,
+    MermaidDiagramOutput,
+    OverrideResolutionsResult,
     PackageTarget,
     ParseLockFileInput,
     ParseManifestInput,
@@ -36,6 +43,8 @@ from knowyourdeps.models import (
     UpgradePlan,
     UpgradePlanInput,
 )
+from knowyourdeps.origins import analyze_dependency_origins
+from knowyourdeps.overrides import generate_override_resolutions
 from knowyourdeps.parsers import (
     parse_manifest,
     parse_package_json,
@@ -49,6 +58,10 @@ from knowyourdeps.reporters import (
 )
 from knowyourdeps.resolver import find_best_safe_version
 from knowyourdeps.simulator import simulate_upgrade
+from knowyourdeps.visualizer import (
+    generate_remediation_mermaid,
+    generate_vulnerability_mermaid,
+)
 
 
 @asynccontextmanager
@@ -266,6 +279,44 @@ async def api_upgrade_plan(
         populate_from_registry=True,
     )
     return await generate_upgrade_plan(client, payload.scan_result, graph, strategy=payload.strategy)
+
+
+@app.post("/api/graph/origins", response_model=DependencyOriginsResult, tags=["Graph & Origins"])
+async def api_dependency_origins(
+    payload: DependencyOriginsInput,
+    _auth: Annotated[str | None, Depends(verify_api_key)] = None,
+):
+    """Distinguish direct manifest packages from transitive child chains across npm and PyPI."""
+    client = get_http_client()
+    return await analyze_dependency_origins(payload, client=client)
+
+
+@app.post("/api/remediate/overrides", response_model=OverrideResolutionsResult, tags=["Remediation"])
+async def api_override_resolutions(
+    payload: GenerateOverridesInput,
+    _auth: Annotated[str | None, Depends(verify_api_key)] = None,
+):
+    """Generate npm overrides and Python constraints snippets for pinned transitive packages."""
+    client = get_http_client()
+    return await generate_override_resolutions(payload, client=client)
+
+
+@app.post("/api/visualize/vulnerabilities", response_model=MermaidDiagramOutput, tags=["Visualizations"])
+async def api_visualize_vulnerabilities(
+    payload: GenerateVulnerabilityMermaidInput,
+    _auth: Annotated[str | None, Depends(verify_api_key)] = None,
+):
+    """Render a sanitized Mermaid flowchart visualizing supply-chain CVE exposure."""
+    return await generate_vulnerability_mermaid(payload)
+
+
+@app.post("/api/visualize/remediation", response_model=MermaidDiagramOutput, tags=["Visualizations"])
+async def api_visualize_remediation(
+    payload: GenerateRemediationMermaidInput,
+    _auth: Annotated[str | None, Depends(verify_api_key)] = None,
+):
+    """Render a sanitized Mermaid flowchart outlining ordered remediation steps."""
+    return generate_remediation_mermaid(payload)
 
 
 def start():

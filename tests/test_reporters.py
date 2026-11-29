@@ -358,3 +358,229 @@ def test_unified_multi_cve_npm_and_pypi_reports_and_suggested_changes(tmp_path):
     assert "1.26.19" in csv_rep.content
     assert "BLOCKED_USE_ALTERNATIVE" in csv_rep.content
     assert "zod" in csv_rep.content
+
+
+def test_v2_reports_separate_direct_transitive_embed_mermaid_and_collapse_long_cves(tmp_path):
+    """v2 Markdown & Action Plan must embed Mermaid diagrams, separate direct/transitive, and collapse >5 CVEs."""
+    from knowyourdeps.models import DependencyOriginsResult, PackageOriginInfo
+
+    axios_vulns = [
+        VulnerabilityRecord(
+            id=f"GHSA-ax-{i:02d}",
+            cve_id=f"CVE-2024-90{i:02d}",
+            ghsa_id=f"GHSA-ax-{i:02d}",
+            severity="CRITICAL" if i <= 2 else "HIGH",
+            title=f"Axios vulnerability {i}",
+            affected_range="< 1.21.0",
+            fixed_version="1.21.0" if i == 1 else "1.20.0",
+            affects_installed_version=True,
+            source_urls=SourceUrls(
+                nvd=f"https://nvd.nist.gov/vuln/detail/CVE-2024-90{i:02d}",
+                osv=f"https://osv.dev/vulnerability/GHSA-ax-{i:02d}",
+            ),
+        )
+        for i in range(1, 13)
+    ]
+    scan = ScanResult(
+        scan_timestamp="2026-11-29T10:00:00Z",
+        total_packages_scanned=4,
+        total_vulnerabilities=14,
+        critical_count=2,
+        high_count=12,
+        medium_count=0,
+        low_count=0,
+        sources_queried=["OSV.dev v1", "GitHub Advisories"],
+        packages=[
+            PackageScanResult(
+                name="axios",
+                version="1.6.0",
+                ecosystem="npm",
+                status="vulnerable",
+                vulnerabilities=axios_vulns,
+                is_direct=True,
+            ),
+            PackageScanResult(
+                name="express",
+                version="4.18.2",
+                ecosystem="npm",
+                status="vulnerable",
+                vulnerabilities=[
+                    VulnerabilityRecord(
+                        id="CVE-2024-45296",
+                        cve_id="CVE-2024-45296",
+                        severity="HIGH",
+                        title="express ReDoS",
+                        fixed_version="4.21.2",
+                        affects_installed_version=True,
+                    )
+                ],
+                is_direct=True,
+            ),
+            PackageScanResult(
+                name="qs",
+                version="6.11.0",
+                ecosystem="npm",
+                status="vulnerable",
+                vulnerabilities=[
+                    VulnerabilityRecord(
+                        id="CVE-2025-15284",
+                        cve_id="CVE-2025-15284",
+                        severity="HIGH",
+                        title="qs arrayLimit bypass",
+                        fixed_version="6.14.1",
+                        affects_installed_version=True,
+                    )
+                ],
+                is_direct=False,
+                parent_packages=["express"],
+            ),
+            PackageScanResult(
+                name="urllib3",
+                version="1.26.4",
+                ecosystem="pypi",
+                status="vulnerable",
+                vulnerabilities=[
+                    VulnerabilityRecord(
+                        id="CVE-2024-37891",
+                        cve_id="CVE-2024-37891",
+                        severity="HIGH",
+                        title="urllib3 proxy header strip",
+                        fixed_version="1.26.19",
+                        affects_installed_version=True,
+                    )
+                ],
+                is_direct=False,
+                parent_packages=["requests"],
+            ),
+        ],
+        clean_packages=[],
+        vulnerable_packages=["axios", "express", "qs", "urllib3"],
+    )
+    origins = DependencyOriginsResult(
+        total_analyzed=4,
+        direct_count=2,
+        transitive_count=2,
+        origins=[
+            PackageOriginInfo(package="axios", version="1.6.0", ecosystem="npm", is_direct=True, dependency_group="direct"),
+            PackageOriginInfo(package="express", version="4.18.2", ecosystem="npm", is_direct=True, dependency_group="direct"),
+            PackageOriginInfo(
+                package="qs",
+                version="6.11.0",
+                ecosystem="npm",
+                is_direct=False,
+                dependency_group="transitive-dependency",
+                direct_parents=["express"],
+                dependency_chains=["express@4.18.2 -> qs@6.11.0"],
+            ),
+            PackageOriginInfo(
+                package="urllib3",
+                version="1.26.4",
+                ecosystem="pypi",
+                is_direct=False,
+                dependency_group="transitive-dependency",
+                direct_parents=["requests"],
+                dependency_chains=["requests@2.28.0 -> urllib3@1.26.4"],
+            ),
+        ],
+    )
+    plan = UpgradePlan(
+        strategy="conservative",
+        total_steps=3,
+        total_cves_fixed=13,
+        risk_level="medium",
+        steps=[
+            UpgradeStep(
+                order=1,
+                package="axios",
+                ecosystem="npm",
+                from_version="1.6.0",
+                to_version="1.21.0",
+                reason="Fixes all 12 advisories cleanly",
+                upgrade_command="npm install axios@1.21.0",
+                rollback_command="npm install axios@1.6.0",
+                cves_fixed=[v.cve_id or v.id for v in axios_vulns],
+                is_direct=True,
+            ),
+            UpgradeStep(
+                order=2,
+                package="qs",
+                ecosystem="npm",
+                from_version="6.11.0",
+                to_version="6.14.1",
+                reason="Updated cleanly alongside express@4.21.2",
+                upgrade_command="npm install qs@6.14.1",
+                rollback_command="npm install qs@6.11.0",
+                cves_fixed=["CVE-2025-15284"],
+                is_direct=False,
+                parent_packages=["express"],
+            ),
+            UpgradeStep(
+                order=3,
+                package="express",
+                ecosystem="npm",
+                from_version="4.18.2",
+                to_version="4.21.2",
+                reason="Fixes express and heals qs",
+                upgrade_command="npm install express@4.21.2",
+                rollback_command="npm install express@4.18.2",
+                cves_fixed=["CVE-2024-45296"],
+                is_direct=True,
+            ),
+        ],
+        unresolvable=[
+            UnresolvablePackage(
+                package="urllib3",
+                current_version="1.26.4",
+                ecosystem="pypi",
+                reason="Cascade failure on requests: requests==2.28.0 requires urllib3<1.27",
+                blocking_reason_summary="Pinned by requests@2.28.0; upgrade requests or add a pip/uv constraint.",
+                suggestion="Upgrade requests or apply constraints.txt.",
+                is_direct=False,
+                parent_packages=["requests"],
+            )
+        ],
+    )
+
+    md_out = generate_markdown_report(
+        ReportMdInput(
+            scan_result=scan,
+            upgrade_plan=plan,
+            dependency_origins=origins,
+            output_path=str(tmp_path / "v2.md"),
+            project_name="TestDepsV2",
+        )
+    )
+    assert "```mermaid\nflowchart LR" in md_out.content
+    assert "2A. Direct Dependencies You Installed" in md_out.content
+    assert "2B. Transitive Sub-Dependencies Grouped by Parent" in md_out.content
+    assert "Pulled by `express`" in md_out.content
+    assert "npm uninstall qs" not in md_out.content
+    assert "Show 4 additional advisory links on `axios@1.6.0`" in md_out.content
+
+    plan_out = generate_suggested_changes_report(
+        SuggestedChangesMdInput(
+            scan_result=scan,
+            upgrade_plan=plan,
+            dependency_origins=origins,
+            output_path=str(tmp_path / "suggested.md"),
+            project_name="TestDepsV2",
+        )
+    )
+    assert "```mermaid\nflowchart TD" in plan_out.content
+    assert "View all 12 hyperlinked CVEs fixed by this upgrade" in plan_out.content
+    assert "Cascade failure on requests:" not in plan_out.content
+    assert "urllib3>=1.26.19" in plan_out.content
+    assert "npm install axios@1.21.0 express@4.21.2" in plan_out.content
+
+    csv_out = generate_csv_report(
+        ReportCsvInput(
+            scan_result=scan,
+            upgrade_plan=plan,
+            dependency_origins=origins,
+            output_path=str(tmp_path / "v2.csv"),
+        )
+    )
+    assert "transitive-dependency" in csv_out.content
+    assert "BLOCKED_PINNED_TRANSITIVE" in csv_out.content
+    assert "1.21.0" in csv_out.content
+

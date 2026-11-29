@@ -109,7 +109,7 @@ def test_api_alternatives():
     assert data[0]["name"] in ["es-toolkit", "radash"]
 
 
-async def test_mcp_lists_all_13_tools_and_runs_new_remediation_tools():
+async def test_mcp_lists_all_17_tools_and_runs_new_remediation_tools():
     tools = await mcp.list_tools()
     names = {t.name for t in tools}
     assert {
@@ -117,8 +117,12 @@ async def test_mcp_lists_all_13_tools_and_runs_new_remediation_tools():
         "simulate_upgrade_impact",
         "get_upgrade_plan",
         "generate_suggested_changes_md",
+        "analyze_dependency_origins",
+        "generate_override_resolutions",
+        "generate_vulnerability_mermaid",
+        "generate_remediation_mermaid",
     }.issubset(names)
-    assert len(names) == 13
+    assert len(names) == 17
 
     import json
 
@@ -308,3 +312,98 @@ async def test_mcp_lists_all_13_tools_and_runs_new_remediation_tools():
         assert api_plan_md.status_code == 200
         assert "npm install body-parser@1.20.3 express@4.21.1" in api_plan_md.json()["content"]
         assert "[`CVE-2024-29041`](https://nvd.nist.gov/vuln/detail/CVE-2024-29041)" in api_plan_md.json()["content"]
+
+        scan_payload = {
+            "scan_timestamp": "2026-11-29T00:00:00Z",
+            "total_packages_scanned": 2,
+            "total_vulnerabilities": 2,
+            "critical_count": 0,
+            "high_count": 2,
+            "medium_count": 0,
+            "low_count": 0,
+            "packages": [
+                {
+                    "name": "express",
+                    "version": "4.17.1",
+                    "ecosystem": "npm",
+                    "status": "vulnerable",
+                    "vulnerabilities": [
+                        {
+                            "id": "CVE-2024-29041",
+                            "cve_id": "CVE-2024-29041",
+                            "severity": "HIGH",
+                            "title": "XSS",
+                            "fixed_version": "4.21.1",
+                            "affects_installed_version": True,
+                        }
+                    ],
+                },
+                {
+                    "name": "body-parser",
+                    "version": "1.19.0",
+                    "ecosystem": "npm",
+                    "status": "vulnerable",
+                    "vulnerabilities": [
+                        {
+                            "id": "CVE-2024-45590",
+                            "cve_id": "CVE-2024-45590",
+                            "severity": "HIGH",
+                            "title": "DoS",
+                            "fixed_version": "1.20.3",
+                            "affects_installed_version": True,
+                        }
+                    ],
+                },
+            ],
+            "vulnerable_packages": ["express", "body-parser"],
+        }
+
+        api_origins = client.post(
+            "/api/graph/origins",
+            json={"scan_result": scan_payload, "lockfile_content": lock_payload},
+        )
+        assert api_origins.status_code == 200
+        orig_map = {o["package"]: o for o in api_origins.json()["origins"]}
+        assert orig_map["express"]["is_direct"] is True
+        assert orig_map["body-parser"]["is_direct"] is False
+        assert "express" in orig_map["body-parser"]["direct_parents"]
+
+        api_overrides = client.post(
+            "/api/remediate/overrides",
+            json={"scan_result": scan_payload, "dependency_origins": api_origins.json()},
+        )
+        assert api_overrides.status_code == 200
+        assert api_overrides.json()["npm_overrides"]["body-parser"] == ">=1.20.3"
+
+        api_vuln_mmd = client.post(
+            "/api/visualize/vulnerabilities",
+            json={"scan_result": scan_payload, "dependency_origins": api_origins.json()},
+        )
+        assert api_vuln_mmd.status_code == 200
+        assert "```mermaid" in api_vuln_mmd.json()["mermaid_block"]
+        assert "flowchart LR" in api_vuln_mmd.json()["raw_mermaid"]
+
+        api_rem_mmd = client.post(
+            "/api/visualize/remediation",
+            json={
+                "scan_result": scan_payload,
+                "upgrade_plan": res_plan.structured_content,
+                "dependency_origins": api_origins.json(),
+            },
+        )
+        assert api_rem_mmd.status_code == 200
+        assert "```mermaid" in api_rem_mmd.json()["mermaid_block"]
+        assert "flowchart TD" in api_rem_mmd.json()["raw_mermaid"]
+
+        # Verify calling the 4 new tools via FastMCP as well
+        mcp_orig = await mcp.call_tool(
+            "analyze_dependency_origins",
+            {"scan_result": scan_payload, "lockfile_content": lock_payload},
+        )
+        assert not mcp_orig.is_error
+        mcp_mmd = await mcp.call_tool(
+            "generate_vulnerability_mermaid",
+            {"scan_result": scan_payload, "dependency_origins": mcp_orig.structured_content},
+        )
+        assert not mcp_mmd.is_error
+        assert "flowchart LR" in mcp_mmd.structured_content["raw_mermaid"]

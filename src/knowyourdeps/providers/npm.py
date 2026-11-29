@@ -162,15 +162,21 @@ CURATED_NPM_ALTERNATIVES: dict[str, list[dict[str, str]]] = {
             "name": "hono",
             "reason": "Ultrafast, lightweight, multi-runtime web framework",
         },
+        {
+            "name": "koa",
+            "reason": "Minimalist expressive HTTP middleware framework from Express creators",
+        },
     ],
     "commander": [
         {"name": "cac", "reason": "Simple yet powerful CLI library for Node.js"},
+        {"name": "citty", "reason": "Elegant modern CLI builder with TypeScript support"},
     ],
     "minimist": [
         {"name": "cac", "reason": "Zero-dependency argument parser and CLI framework"},
     ],
     "jsonwebtoken": [
         {"name": "jose", "reason": "Standards-compliant JWS/JWE/JWT implementation with WebCrypto support"},
+        {"name": "@tsndr/cloudflare-worker-jwt", "reason": "Lightweight zero-dependency JWT signing and verification"},
     ],
     "marked": [
         {"name": "markdown-it", "reason": "Extensible CommonMark parser with active plugin ecosystem"},
@@ -204,7 +210,7 @@ async def search_npm_alternatives(
     clean_name = package_name.lower().strip()
     results: list[AlternativePackage] = []
 
-    # 1. Check curated high-confidence mapping first
+    # 1. Check curated high-confidence mapping first — return immediately to avoid unrelated keyword noise
     if clean_name in CURATED_NPM_ALTERNATIVES:
         for item in CURATED_NPM_ALTERNATIVES[clean_name][:limit]:
             alt_name = item["name"]
@@ -227,24 +233,26 @@ async def search_npm_alternatives(
                     engines=engines,
                 )
             )
-        if len(results) >= limit:
-            return results
+        if results:
+            return results[:limit]
 
-    # 2. Dynamic registry search using target package keywords or description terms
+    # 2. Dynamic registry search using target package keywords (filtered for domain relevance & adoption)
     target_meta = await get_npm_metadata(client, package_name)
     keywords = target_meta.get("keywords", []) if isinstance(target_meta, dict) else []
+    target_kw_set = {str(k).lower() for k in keywords if k}
     query_terms: list[str] = [str(k) for k in keywords[:3] if k]
     if not query_terms and isinstance(target_meta, dict):
         desc = str(target_meta.get("description") or "")
         tokens = [w.strip(".,()[]:;") for w in desc.split() if len(w) >= 4]
         query_terms = tokens[:3]
 
+    _NOISY_PREFIXES = ("@nestjs/", "eslint-plugin-", "eslint-config-", "@types/", "webpack-plugin-")
     if query_terms:
         search_param = f"keywords:{' '.join(query_terms)}" if keywords else " ".join(query_terms)
         try:
             search_res = await client.get(
                 npm_search_url(),
-                params={"text": search_param, "size": limit + 4},
+                params={"text": search_param, "size": limit + 6},
                 headers={"User-Agent": settings.user_agent},
                 timeout=6.0,
             )
@@ -255,8 +263,15 @@ async def search_npm_alternatives(
                     p_name = pkg.get("name")
                     if not p_name or p_name.lower() == clean_name or any(r.name == p_name for r in results):
                         continue
+                    if not clean_name.startswith(_NOISY_PREFIXES) and p_name.lower().startswith(_NOISY_PREFIXES):
+                        continue
+                    cand_kws = {str(k).lower() for k in (pkg.get("keywords") or []) if k}
+                    if target_kw_set and cand_kws and len(target_kw_set & cand_kws) < 1:
+                        continue
 
                     downloads = await get_npm_weekly_downloads(client, p_name)
+                    if target_kw_set and downloads and downloads < 5000:
+                        continue
                     meta = await get_npm_metadata(client, p_name)
                     ver = pkg.get("version", "latest")
                     lic, last_pub, engines = _extract_npm_alt_details(meta, ver)
@@ -274,9 +289,9 @@ async def search_npm_alternatives(
                             engines=engines,
                         )
                     )
-                    if len(results) >= limit + 2:
+                    if len(results) >= limit:
                         break
         except Exception:
             pass
 
-    return results[: limit + 2]
+    return results[:limit]
