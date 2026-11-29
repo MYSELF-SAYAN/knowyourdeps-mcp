@@ -445,6 +445,7 @@ async def test_mcp_lists_all_18_tools_and_runs_new_remediation_tools():
                 "project_name": "API Graph",
                 "direction": "LR",
                 "group_by": "ecosystem",
+                "output_path": None,
             },
         )
         assert api_full_mmd.status_code == 200
@@ -457,6 +458,7 @@ async def test_mcp_lists_all_18_tools_and_runs_new_remediation_tools():
             {
                 "lockfile_content": lock_payload,
                 "project_name": "MCP Graph",
+                "output_path": None,
             },
         )
         assert not mcp_full_mmd.is_error

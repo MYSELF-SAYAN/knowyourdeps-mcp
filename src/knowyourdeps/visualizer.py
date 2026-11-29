@@ -512,11 +512,16 @@ def _sanitize_edge_label(raw: str) -> str:
 def build_mermaid_live_url(raw_mermaid: str, *, theme: str = "base") -> str:
     """Encode a Mermaid diagram into a 1-click `https://mermaid.live/edit#pako:...` URL."""
     payload = json.dumps(
-        {"code": raw_mermaid, "mermaid": {"theme": theme}, "autoSync": True, "updateDiagram": True},
+        {
+            "code": raw_mermaid,
+            "mermaid": json.dumps({"theme": theme}, separators=(",", ":")),
+            "autoSync": True,
+            "updateDiagram": True,
+        },
         separators=(",", ":"),
     ).encode("utf-8")
     compressed = zlib.compress(payload, level=9)
-    encoded = base64.urlsafe_b64encode(compressed).decode("ascii")
+    encoded = base64.urlsafe_b64encode(compressed).decode("ascii").rstrip("=")
     return f"https://mermaid.live/edit#pako:{encoded}"
 
 

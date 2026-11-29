@@ -557,8 +557,8 @@ class FullDependencyMermaidInput(BaseModel):
         description="Maximum nodes to render before summarizing deeper leaves (10-500)",
     )
     output_path: str | None = Field(
-        None,
-        description="Optional file path (e.g. 'output/dependency-graph.mmd' or 'output/dependency-graph.md') to save the diagram",
+        "output/dependency-graph.mmd",
+        description="File path (e.g. 'output/dependency-graph.mmd' or 'output/dependency-graph.md') to save the diagram (pass null/empty to skip writing)",
     )
 
 

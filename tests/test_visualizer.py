@@ -245,6 +245,7 @@ async def test_full_dependency_mermaid_npm_lockfile_hub_and_nested_copy():
             project_name="Demo App",
             direction="LR",
             group_by="ecosystem",
+            output_path=None,
         )
     )
     assert out.diagram_type == "full_dependency_graph"
@@ -259,9 +260,11 @@ async def test_full_dependency_mermaid_npm_lockfile_hub_and_nested_copy():
     # Nested node_modules copy should render as a dotted edge
     assert "-.->" in out.raw_mermaid
     assert "nested" in out.raw_mermaid
-    # Valid mermaid.live pako round-trip
+    # Valid mermaid.live pako round-trip (state.mermaid must be a JSON string)
     decoded = _decode_mermaid_live_url(out.mermaid_live_url)
     assert decoded["code"] == out.raw_mermaid
+    assert isinstance(decoded["mermaid"], str)
+    assert json.loads(decoded["mermaid"]) == {"theme": "base"}
     assert not re.search(r"<(br|b|span|div)\b", out.raw_mermaid, flags=re.IGNORECASE)
 
 
@@ -293,6 +296,7 @@ version = "2024.2.2"
             lockfile_content=uv_lock,
             project_name="PyService",
             group_by="ecosystem",
+            output_path=None,
         )
     )
     assert out.diagram_type == "full_dependency_graph"
@@ -336,6 +340,7 @@ version = "2024.2.2"
                 FullDependencyMermaidInput(
                     packages=[PackageTarget(name="flask", version="3.0.3", ecosystem="pypi")],
                     project_name="Flask Preview",
+                    output_path=None,
                 ),
                 client=client,
             )
@@ -364,6 +369,7 @@ async def test_full_dependency_mermaid_adversarial_safety_cycles_and_truncation(
             lockfile_content=lockfile,
             project_name="Edge Cases",
             max_nodes=10,
+            output_path=None,
         )
     )
     # No bare 'end' node ID (must be prefixed with pkg_npm_...)
@@ -385,7 +391,7 @@ async def test_full_dependency_mermaid_adversarial_safety_cycles_and_truncation(
         },
     }
     out_trunc = await generate_full_dependency_mermaid(
-        FullDependencyMermaidInput(lockfile_content=big_lock, max_nodes=10)
+        FullDependencyMermaidInput(lockfile_content=big_lock, max_nodes=10, output_path=None)
     )
     assert out_trunc.truncated_count > 0
     assert "more transitive dependencies omitted" in out_trunc.raw_mermaid
@@ -435,6 +441,7 @@ async def test_full_dependency_mermaid_layer_grouping_and_cve_overlay():
             scan_result=scan,
             group_by="layer",
             direction="TD",
+            output_path=None,
         )
     )
     assert "flowchart TD" in out.raw_mermaid
@@ -445,7 +452,8 @@ async def test_full_dependency_mermaid_layer_grouping_and_cve_overlay():
 
 
 @pytest.mark.asyncio
-async def test_full_dependency_mermaid_writes_output_path(tmp_path):
+async def test_full_dependency_mermaid_writes_output_path(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     lockfile = {
         "name": "save-test",
         "lockfileVersion": 3,
@@ -454,17 +462,17 @@ async def test_full_dependency_mermaid_writes_output_path(tmp_path):
             "node_modules/express": {"version": "4.21.1"},
         },
     }
-    mmd_path = tmp_path / "output" / "dependency-graph.mmd"
-    out_mmd = await generate_full_dependency_mermaid(
+    # Default output_path should save to output/dependency-graph.mmd
+    out_default = await generate_full_dependency_mermaid(
         FullDependencyMermaidInput(
             lockfile_content=lockfile,
             project_name="Save Test",
-            output_path=str(mmd_path),
         )
     )
-    assert out_mmd.file_path == str(mmd_path)
-    assert mmd_path.exists()
-    assert mmd_path.read_text(encoding="utf-8").strip() == out_mmd.raw_mermaid
+    default_mmd = tmp_path / "output" / "dependency-graph.mmd"
+    assert out_default.file_path == "output\\dependency-graph.mmd" or out_default.file_path == "output/dependency-graph.mmd"
+    assert default_mmd.exists()
+    assert default_mmd.read_text(encoding="utf-8").strip() == out_default.raw_mermaid
 
     md_path = tmp_path / "output" / "dependency-graph.md"
     out_md = await generate_full_dependency_mermaid(
